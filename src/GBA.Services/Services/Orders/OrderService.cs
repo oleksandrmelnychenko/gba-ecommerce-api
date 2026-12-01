@@ -429,13 +429,24 @@ public sealed class OrderService : IOrderService {
             IClientShoppingCartRepository shoppingCartRepository =
                 _clientRepositoriesFactory.NewClientShoppingCartRepository(connection);
 
+            (ClientAgreement selectedClientAgreement, Workplace workplace) = ShopClientAgreements.ResolveWithWorkplace(
+                clientNetId,
+                _clientRepositoriesFactory.NewClientAgreementRepository(connection),
+                _clientRepositoriesFactory.NewWorkplaceRepository(connection));
+            bool isVatCart = selectedClientAgreement.Agreement.WithVATAccounting;
+
             ClientShoppingCart clientShoppingCart = CheckoutLocks.LockShoppingCart(
                 connection,
-                shoppingCartRepository.GetByClientNetId(clientNetId, withVat),
-                () => shoppingCartRepository.GetByClientNetId(clientNetId, withVat));
+                shoppingCartRepository.GetByClientAgreementNetId(selectedClientAgreement.NetUid, isVatCart, workplace?.Id),
+                () => shoppingCartRepository.GetByClientAgreementNetId(selectedClientAgreement.NetUid, isVatCart, workplace?.Id));
 
             if (clientShoppingCart == null || !clientShoppingCart.OrderItems.Any())
                 throw new ArgumentException("You need to add products first.");
+
+            Guid managedClientNetId = workplace == null
+                ? clientNetId
+                : _clientRepositoriesFactory.NewClientRepository(connection).GetByIdWithRegionCode(workplace.MainClientId)?.NetUid
+                  ?? clientNetId;
 
             IReadOnlyList<StockReservationReconciliationRow> reconciliationBefore =
                 CheckoutStockReconciliation.Snapshot(_productRepositoriesFactory, connection, clientShoppingCart.OrderItems.Select(item => item.Id));
@@ -443,7 +454,7 @@ public sealed class OrderService : IOrderService {
             Order order = new() {
                 OrderSource = OrderSource.Shop,
                 OrderStatus = OrderStatus.NewOrderCart,
-                UserId = _userRepositoriesFactory.NewUserRepository(connection).GetManagerOrGBAIdByClientNetId(clientNetId),
+                UserId = _userRepositoriesFactory.NewUserRepository(connection).GetManagerOrGBAIdByClientNetId(managedClientNetId),
                 ClientAgreement = _clientRepositoriesFactory
                     .NewClientAgreementRepository(connection)
                     .GetByIdWithAgreementAndOrganization(clientShoppingCart.ClientAgreementId)
@@ -465,6 +476,7 @@ public sealed class OrderService : IOrderService {
                 OrderId = order.Id,
                 UserId = order.UserId,
                 IsVatSale = clientShoppingCart.IsVatCart,
+                WorkplaceId = workplace?.Id,
                 BaseLifeCycleStatusId =
                     _saleRepositoriesFactory
                         .NewBaseLifeCycleStatusRepository(connection)

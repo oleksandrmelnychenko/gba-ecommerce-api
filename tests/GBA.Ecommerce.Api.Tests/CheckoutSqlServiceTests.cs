@@ -259,13 +259,11 @@ public sealed class CheckoutSqlServiceTests(CheckoutSqlFixture fixture) {
 
     [Fact]
     public async Task Different_carts_of_one_client_check_out_at_the_same_time_without_waiting_for_each_other() {
-        if (!Ready(out _)) return;
+        if (!Ready(out CheckoutScenario scenario)) return;
 
-        TwoCartScenario? twoCarts = TwoCarts();
-        if (twoCarts == null) return;
-
-        await PrepareCart(twoCarts.NonVat, twoCarts.NonVatProductNetUid);
-        await PrepareCart(twoCarts.Vat, twoCarts.VatProductNetUid);
+        await PrepareCart(scenario, scenario.ProductNetUids[0]);
+        (_, Guid workplaceNetUid) = CreateWorkplace(scenario, scenario.ClientAgreementId);
+        await NewCartService().Add(NewCartLine(scenario.ProductNetUids[1]), workplaceNetUid, scenario.WithVat);
 
         using Barrier bothInsideTheirTransactions = new(2);
         Mock<IUserRepositoriesFactory> users = new();
@@ -279,9 +277,9 @@ public sealed class CheckoutSqlServiceTests(CheckoutSqlFixture fixture) {
 
         CheckoutResult[] results = await Task.WhenAll(
             Task.Run(() => NewOrderService(users.Object).GenerateNewOrderAndSaleFromClientShoppingCart(
-                twoCarts.NonVat.ClientNetUid, false, NewAttempt())),
+                scenario.ClientNetUid, scenario.WithVat, NewAttempt())),
             Task.Run(() => NewOrderService(users.Object).GenerateNewOrderAndSaleFromClientShoppingCart(
-                twoCarts.Vat.ClientNetUid, true, NewAttempt())));
+                workplaceNetUid, scenario.WithVat, NewAttempt())));
 
         Assert.All(results, result => Assert.False(result.IsReplay));
         Assert.NotEqual(results[0].Sale.OrderId, results[1].Sale.OrderId);
@@ -787,6 +785,56 @@ public sealed class CheckoutSqlServiceTests(CheckoutSqlFixture fixture) {
         Assert.Equal(0, address.GetProperty("DeliveryRecipientId").GetInt64());
         Assert.Equal("Lviv", address.GetProperty("City").GetString());
         Assert.Equal("5", address.GetProperty("Department").GetString());
+    }
+
+    [Fact]
+    public async Task Cart_checkout_orders_the_cart_of_the_selected_agreement_whatever_vat_mode_the_caller_names() {
+        if (!Ready(out CheckoutScenario scenario)) return;
+
+        OrderItem item = await AddFreshCartItem(scenario, 0);
+
+        CheckoutResult result = await NewOrderService().GenerateNewOrderAndSaleFromClientShoppingCart(
+            scenario.ClientNetUid, !scenario.WithVat, NewAttempt());
+
+        CartItemState moved = ReadItem(item.NetUid);
+        Assert.Equal(SaleOrderId(result.Sale.Id), moved.OrderId);
+        Assert.Null(moved.ClientShoppingCartId);
+    }
+
+    [Fact]
+    public async Task A_workplace_login_checks_out_its_own_cart_and_leaves_the_owners_cart_alone() {
+        if (!Ready(out CheckoutScenario scenario)) return;
+
+        OrderItem ownerItem = await AddFreshCartItem(scenario, 1);
+        (long workplaceId, Guid workplaceNetUid) = CreateWorkplace(scenario, scenario.ClientAgreementId);
+        OrderItem workplaceItem = await NewCartService().Add(
+            NewCartLine(scenario.ProductNetUids[0]), workplaceNetUid, scenario.WithVat);
+
+        CheckoutResult result = await NewOrderService().GenerateNewOrderAndSaleFromClientShoppingCart(
+            workplaceNetUid, scenario.WithVat, NewAttempt());
+
+        Assert.Equal(SaleOrderId(result.Sale.Id), ReadItem(workplaceItem.NetUid).OrderId);
+        Assert.Null(ReadItem(ownerItem.NetUid).OrderId);
+        StoredSale stored = ReadSale(result.Sale.Id);
+        Assert.Equal(workplaceId, stored.WorkplaceId);
+        Assert.Equal(ManagerId(scenario), stored.UserId);
+    }
+
+    [Fact]
+    public async Task Offer_acceptance_by_a_workplace_login_moves_its_own_cart_into_the_order() {
+        if (!Ready(out CheckoutScenario scenario)) return;
+
+        OrderItem ownerItem = await AddFreshCartItem(scenario, 1);
+        (_, Guid workplaceNetUid) = CreateWorkplace(scenario, scenario.ClientAgreementId);
+        OrderItem workplaceItem = await NewCartService().Add(
+            NewCartLine(scenario.ProductNetUids[0]), workplaceNetUid, scenario.WithVat);
+        (Guid offerNetUid, Guid offerItemNetUid) = CreateOffer(scenario, OfferScopeProduct(scenario, 2), 1);
+
+        CheckoutResult result = await NewOfferService().GenerateNewOrderAndSaleFromOffer(
+            OfferSelection(offerNetUid, offerItemNetUid, 1), workplaceNetUid, true, NewAttempt());
+
+        Assert.Equal(SaleOrderId(result.Sale.Id), ReadItem(workplaceItem.NetUid).OrderId);
+        Assert.Null(ReadItem(ownerItem.NetUid).OrderId);
     }
 
     private static async Task<T[]> SettleSameKeyRace<T>(IEnumerable<Task<T>> submissions) {

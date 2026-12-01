@@ -12,6 +12,7 @@ using GBA.Common.Helpers;
 using GBA.Common.Models;
 using GBA.Common.ResourceNames.ECommerce;
 using GBA.Domain.DbConnectionFactory.Contracts;
+using GBA.Domain.Entities;
 using GBA.Domain.Entities.Clients;
 using GBA.Domain.Entities.Products;
 using GBA.Domain.Entities.Sales;
@@ -189,10 +190,7 @@ public sealed class OfferService : IOfferService {
                 throw new Exception(OfferResourceNames.OFFER_PROCESSED);
 
             ClientShoppingCart currentCart = addCurrentCartItems
-                ? CheckoutLocks.LockShoppingCart(
-                    connection,
-                    shoppingCartRepository.GetByClientNetId(clientNetId, offer.IsVatCart),
-                    () => shoppingCartRepository.GetByClientNetId(clientNetId, offer.IsVatCart))
+                ? LockCurrentCart(connection, shoppingCartRepository, clientNetId, offer)
                 : null;
 
             IReadOnlyList<StockReservationReconciliationRow> reconciliationBefore =
@@ -396,6 +394,32 @@ public sealed class OfferService : IOfferService {
 
             return CheckoutSaleResponse.From(createdSale);
         }));
+    }
+
+    private ClientShoppingCart LockCurrentCart(
+        IDbConnection connection,
+        IClientShoppingCartRepository shoppingCartRepository,
+        Guid clientNetId,
+        ClientShoppingCart offer) {
+        ClientAgreement cartAgreement;
+        Workplace workplace;
+
+        try {
+            (cartAgreement, workplace) = ShopClientAgreements.ResolveWithWorkplace(
+                clientNetId,
+                _clientRepositoriesFactory.NewClientAgreementRepository(connection),
+                _clientRepositoriesFactory.NewWorkplaceRepository(connection));
+        } catch (ArgumentException) {
+            return null;
+        }
+
+        bool isVatCart = cartAgreement.Agreement.WithVATAccounting;
+        if (cartAgreement.Id != offer.ClientAgreementId || isVatCart != offer.IsVatCart) return null;
+
+        return CheckoutLocks.LockShoppingCart(
+            connection,
+            shoppingCartRepository.GetByClientAgreementNetId(cartAgreement.NetUid, isVatCart, workplace?.Id),
+            () => shoppingCartRepository.GetByClientAgreementNetId(cartAgreement.NetUid, isVatCart, workplace?.Id));
     }
 
     private static List<(OrderItem Source, OrderItem Item)> BuildCanonicalOfferItems(
