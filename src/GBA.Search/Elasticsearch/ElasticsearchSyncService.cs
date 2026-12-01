@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Data.Common;
 using System.Diagnostics;
@@ -53,6 +54,8 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
     private static readonly LogThrottle TransactionProbeWarning = new(TimeSpan.FromHours(24));
     private static PriceWindow? _flushedPriceWindow;
     private static int _catalogInvalidationPending;
+    private static readonly ConcurrentDictionary<long, byte> SkippedDocumentIds = new();
+    private static readonly ConcurrentDictionary<long, byte> SkippedMissingDocumentIds = new();
 
     private sealed record PriceWindow(DateTime Since, string Fingerprint);
 
@@ -95,6 +98,21 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
         string actionName,
         int expectedCount,
         bool allowNotFound = false) {
+        BulkOutcome outcome = ReadBulkResponse(responseBody, actionName, expectedCount, allowNotFound);
+        if (outcome.Failures.Count > 0) {
+            throw new InvalidOperationException(
+                $"Elasticsearch bulk {actionName} failed for {outcome.Failures.Count}/{expectedCount} items. "
+                + $"First error: {outcome.Failures[0].Error}");
+        }
+
+        return outcome.Changed;
+    }
+
+    internal static BulkOutcome ReadBulkResponse(
+        string responseBody,
+        string actionName,
+        int expectedCount,
+        bool allowNotFound = false) {
         using JsonDocument jsonDoc = JsonDocument.Parse(responseBody);
         JsonElement root = jsonDoc.RootElement;
 
@@ -106,19 +124,19 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
 
         if (!root.TryGetProperty("items", out JsonElement items)
             || items.ValueKind != JsonValueKind.Array) {
-            if (!errorsElement.GetBoolean()) return expectedCount;
+            if (!errorsElement.GetBoolean()) return new BulkOutcome(expectedCount, []);
 
             throw new InvalidOperationException(
                 $"Elasticsearch bulk {actionName} reported errors without item details.");
         }
 
         int changed = 0;
-        int errorCount = 0;
-        string? firstError = null;
+        int position = -1;
+        List<BulkItemFailure> failures = [];
         foreach (JsonElement item in items.EnumerateArray()) {
+            position++;
             if (!item.TryGetProperty(actionName, out JsonElement result)) {
-                errorCount++;
-                firstError ??= "missing action result";
+                failures.Add(new BulkItemFailure(position, "missing action result"));
                 continue;
             }
 
@@ -132,22 +150,19 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
 
             if (allowNotFound && status == 404) continue;
 
-            errorCount++;
-            if (firstError == null) {
-                firstError = result.TryGetProperty("error", out JsonElement error)
+            failures.Add(new BulkItemFailure(
+                position,
+                result.TryGetProperty("error", out JsonElement error)
                     ? error.ToString()
-                    : $"HTTP {status}";
-            }
+                    : $"HTTP {status}"));
         }
 
-        if (errorCount > 0) {
-            throw new InvalidOperationException(
-                $"Elasticsearch bulk {actionName} failed for {errorCount}/{expectedCount} items. "
-                + $"First error: {firstError}");
-        }
-
-        return changed;
+        return new BulkOutcome(changed, failures);
     }
+
+    internal sealed record BulkItemFailure(int Position, string Error);
+
+    internal sealed record BulkOutcome(int Changed, IReadOnlyList<BulkItemFailure> Failures);
 
     private static bool IsNoop(JsonElement result) =>
         result.TryGetProperty("result", out JsonElement outcome)
@@ -205,6 +220,7 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
             int totalIndexed = 0;
             bool swapped = false;
             DateTime changeFloor;
+            SkippedDocumentIds.Clear();
             try {
                 changeFloor = await ReadNextChangeFloorAsync(runStart, ct);
                 List<ProductSyncData> products = await _repository.GetAllProductsAsync();
@@ -229,6 +245,8 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
                     "refresh interval restore",
                     refreshSettingsBody);
 
+                await _indexService.ForceMergeAsync(newIndex, ct);
+
                 // Make the new index searchable, then atomically swap the alias and prune old indices.
                 HttpResponseMessage refreshResponse = await _http.PostAsync($"{newIndex}/_refresh", null, ct);
                 string refreshBody = await refreshResponse.Content.ReadAsStringAsync(ct);
@@ -239,6 +257,10 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
                 }
 
                 swapped = true;
+                SkippedMissingDocumentIds.Clear();
+                foreach (long skippedId in SkippedDocumentIds.Keys) {
+                    SkippedMissingDocumentIds.TryAdd(skippedId, 0);
+                }
             } finally {
                 if (!swapped) {
                     await DeleteAbandonedIndexAsync(newIndex);
@@ -314,6 +336,8 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
         TransactionProbeWarning.Reset();
         Volatile.Write(ref _flushedPriceWindow, null);
         Interlocked.Exchange(ref _catalogInvalidationPending, 0);
+        SkippedDocumentIds.Clear();
+        SkippedMissingDocumentIds.Clear();
     }
 
     private async Task InvalidatePricesWhenTheirInputsChangedAsync(DateTime since, CancellationToken ct) {
@@ -514,6 +538,7 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
         long indexedCount = await _indexService.CountDocumentsAsync(ct);
         long liveCount = await _repository.GetLiveProductCountAsync();
         if (indexedCount == liveCount) return (0, 0);
+        if (liveCount - indexedCount == SkippedMissingDocumentIds.Count) return (0, 0);
 
         List<long> indexedIds = await _indexService.GetIndexedProductIdsAsync(ct);
         List<long> liveIds = await _repository.GetLiveProductIdsAsync();
@@ -532,6 +557,11 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
         }
 
         (int indexed, int vanished) = await IndexByIdsAsync(missingIds, ct);
+        SkippedMissingDocumentIds.Clear();
+        foreach (long missingId in missingIds) {
+            if (SkippedDocumentIds.ContainsKey(missingId)) SkippedMissingDocumentIds.TryAdd(missingId, 0);
+        }
+
         if (deleted > 0 && missingIds.Count == 0) {
             await RefreshAliasAsync(ct);
         }
@@ -634,6 +664,50 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
         string? targetIndex = null) {
         if (documents.Count == 0) return 0;
 
+        BulkOutcome outcome = await SendBulkAsync(documents, targetIndex, ct);
+        if (outcome.Failures.Count == 0) {
+            ForgetSkipped(documents);
+            return outcome.Changed;
+        }
+
+        int changed = outcome.Changed;
+        HashSet<int> failed = outcome.Failures.Select(failure => failure.Position).ToHashSet();
+        ForgetSkipped(documents.Where((_, position) => !failed.Contains(position)).ToArray());
+        ProductDocument[] ordered = documents as ProductDocument[] ?? documents.ToArray();
+        foreach (BulkItemFailure failure in outcome.Failures) {
+            ProductDocument document = ordered[failure.Position];
+            BulkOutcome retry = await SendBulkAsync([document], targetIndex, ct);
+            if (retry.Failures.Count == 0) {
+                changed += retry.Changed;
+                SkippedDocumentIds.TryRemove(document.Id, out _);
+                SkippedMissingDocumentIds.TryRemove(document.Id, out _);
+                continue;
+            }
+
+            if (SkippedDocumentIds.TryAdd(document.Id, 0)) {
+                _log.LogError(
+                    "Search document for product {ProductId} was rejected by Elasticsearch and skipped: {Error}",
+                    document.Id,
+                    retry.Failures[0].Error);
+            }
+        }
+
+        return changed;
+    }
+
+    private static void ForgetSkipped(IReadOnlyCollection<ProductDocument> written) {
+        if (SkippedDocumentIds.IsEmpty) return;
+
+        foreach (ProductDocument document in written) {
+            SkippedDocumentIds.TryRemove(document.Id, out _);
+            SkippedMissingDocumentIds.TryRemove(document.Id, out _);
+        }
+    }
+
+    private async Task<BulkOutcome> SendBulkAsync(
+        IReadOnlyCollection<ProductDocument> documents,
+        string? targetIndex,
+        CancellationToken ct) {
         StringBuilder sb = new StringBuilder();
         foreach (ProductDocument doc in documents) {
             string source = JsonSerializer.Serialize(doc, JsonOptions);
@@ -651,7 +725,7 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
         HttpResponseMessage response = await _http.PostAsync("_bulk", content, ct);
         string responseBody = await response.Content.ReadAsStringAsync(ct);
         EnsureSuccessfulHttpResponse(response, $"bulk {action}", responseBody);
-        return ValidateBulkResponse(responseBody, action, documents.Count);
+        return ReadBulkResponse(responseBody, action, documents.Count);
     }
 
     internal static string BuildIndexActionLine(long id, string index, bool requireAlias) {

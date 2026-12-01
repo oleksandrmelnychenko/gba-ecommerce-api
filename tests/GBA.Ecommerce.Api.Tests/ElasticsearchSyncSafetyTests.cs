@@ -1095,7 +1095,8 @@ public sealed partial class ElasticsearchSyncSafetyTests {
         int maxRetries,
         SuccessfulElasticsearchHandler? handler = null,
         TestElasticsearchIndexService? index = null,
-        int retryBaseDelayMilliseconds = 1) {
+        int retryBaseDelayMilliseconds = 1,
+        SyncSettings? syncSettings = null) {
         HttpClient http = new(handler ?? new SuccessfulElasticsearchHandler()) {
             BaseAddress = new Uri("http://elasticsearch/")
         };
@@ -1107,7 +1108,7 @@ public sealed partial class ElasticsearchSyncSafetyTests {
                 MaxRetries = maxRetries,
                 RetryBaseDelayMilliseconds = retryBaseDelayMilliseconds
             }),
-            Options.Create(new SyncSettings {
+            Options.Create(syncSettings ?? new SyncSettings {
                 BatchSize = 1000,
                 LagWarningSeconds = 60
             }),
@@ -1367,21 +1368,34 @@ public sealed partial class ElasticsearchSyncSafetyTests {
             return Task.FromResult(Healthy);
         }
 
+        public List<string> Events { get; } = [];
+        public bool ForceMergeSucceeds { get; set; } = true;
+
         public Task<string?> CreateVersionedIndexAsync(
             CancellationToken ct = default) {
             CreateCalls++;
+            if (CreateSucceeds) Events.Add("create:products_test");
             return Task.FromResult<string?>(CreateSucceeds ? "products_test" : null);
+        }
+
+        public Task<bool> ForceMergeAsync(string index, CancellationToken ct = default) {
+            Events.Add($"forcemerge:{index}");
+            return Task.FromResult(ForceMergeSucceeds);
         }
 
         public Task<bool> SwapAliasAsync(
             string targetIndex,
-            CancellationToken ct = default) =>
-            Task.FromResult(SwapSucceeds);
+            CancellationToken ct = default) {
+            Events.Add($"swap:{targetIndex}");
+            return Task.FromResult(SwapSucceeds);
+        }
 
         public Task<int> CleanupOldVersionedIndicesAsync(
             int keep,
-            CancellationToken ct = default) =>
-            Task.FromResult(0);
+            CancellationToken ct = default) {
+            Events.Add($"cleanup:{keep}");
+            return Task.FromResult(0);
+        }
     }
 
     private sealed class SuccessfulElasticsearchHandler : HttpMessageHandler {
@@ -1391,6 +1405,7 @@ public sealed partial class ElasticsearchSyncSafetyTests {
         public List<string> Requests { get; } = [];
         public Dictionary<long, string> Documents { get; } = new();
         public Dictionary<long, string> ItemErrors { get; } = new();
+        public HashSet<long> TransientItemErrors { get; } = [];
 
         public void Seed(params long[] ids) {
             foreach (long id in ids) Documents[id] = "{}";
@@ -1439,6 +1454,12 @@ public sealed partial class ElasticsearchSyncSafetyTests {
                 }
 
                 string source = lines[++i];
+                if (TransientItemErrors.Remove(id)) {
+                    errors = true;
+                    items.Add($"{{\"{operation.Name}\":{{\"_id\":\"{id}\",\"status\":429,\"error\":{{\"type\":\"es_rejected_execution_exception\",\"reason\":\"busy\"}}}}}}");
+                    continue;
+                }
+
                 if (ItemErrors.TryGetValue(id, out string? error)) {
                     errors = true;
                     items.Add($"{{\"{operation.Name}\":{{\"_id\":\"{id}\",\"status\":400,\"error\":{{\"type\":\"{error}\",\"reason\":\"rejected\"}}}}}}");

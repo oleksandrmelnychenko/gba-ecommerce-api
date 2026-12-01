@@ -36,6 +36,8 @@ public interface IElasticsearchIndexService {
     Task<List<long>> GetIndexedProductIdsAsync(CancellationToken ct = default);
 
     Task<string?> GetIndexSchemaVersionAsync(CancellationToken ct = default);
+
+    Task<bool> ForceMergeAsync(string index, CancellationToken ct = default);
 }
 
 public sealed class ElasticsearchIndexService : IElasticsearchIndexService {
@@ -45,7 +47,11 @@ public sealed class ElasticsearchIndexService : IElasticsearchIndexService {
 
     private const int IdScanPageSize = 10000;
 
-    public const string IndexSchemaVersion = "products-v2-lookalike-fold";
+    public const string IndexSchemaVersion = "products-v3-compact-ngram";
+
+    private const int UnboundedKeywordLimit = 8191;
+    private static readonly TimeSpan ForceMergeDeadline = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan ForceMergeMaxPollDelay = TimeSpan.FromSeconds(2);
 
     private static readonly JsonSerializerOptions JsonOptions = new() {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -258,6 +264,53 @@ public sealed class ElasticsearchIndexService : IElasticsearchIndexService {
         return null;
     }
 
+    public async Task<bool> ForceMergeAsync(string index, CancellationToken ct = default) {
+        HttpResponseMessage response = await _http.PostAsync(
+            $"{index}/_forcemerge?max_num_segments=1&wait_for_completion=false",
+            null,
+            ct);
+        if (!response.IsSuccessStatusCode) {
+            string error = await response.Content.ReadAsStringAsync(ct);
+            _log.LogWarning("Force merge of {Index} was not accepted: {Error}", index, error);
+            return false;
+        }
+
+        long deadline = Environment.TickCount64 + (long)ForceMergeDeadline.TotalMilliseconds;
+        TimeSpan delay = TimeSpan.FromMilliseconds(250);
+        while (true) {
+            int? segments = await CountSegmentsAsync(index, ct);
+            if (segments <= 1) return true;
+
+            if (segments is null || Environment.TickCount64 >= deadline) {
+                _log.LogWarning(
+                    "Force merge of {Index} did not finish in {Minutes:0} minutes ({Segments} segments left); continuing without it",
+                    index,
+                    ForceMergeDeadline.TotalMinutes,
+                    segments);
+                return false;
+            }
+
+            await Task.Delay(delay, ct);
+            delay = delay + delay < ForceMergeMaxPollDelay ? delay + delay : ForceMergeMaxPollDelay;
+        }
+    }
+
+    private async Task<int?> CountSegmentsAsync(string index, CancellationToken ct) {
+        HttpResponseMessage response = await _http.GetAsync(
+            $"{index}/_stats/segments?filter_path=_all.primaries.segments.count",
+            ct);
+        if (!response.IsSuccessStatusCode) return null;
+
+        using JsonDocument doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+        return doc.RootElement.TryGetProperty("_all", out JsonElement all)
+               && all.TryGetProperty("primaries", out JsonElement primaries)
+               && primaries.TryGetProperty("segments", out JsonElement segments)
+               && segments.TryGetProperty("count", out JsonElement count)
+               && count.TryGetInt32(out int value)
+            ? value
+            : null;
+    }
+
     public async Task<List<long>> GetIndexedProductIdsAsync(CancellationToken ct = default) {
         List<long> ids = new();
         long? searchAfter = null;
@@ -292,6 +345,35 @@ public sealed class ElasticsearchIndexService : IElasticsearchIndexService {
         }
     }
 
+    internal static string BuildIndexSettingsJson() =>
+        JsonSerializer.Serialize(BuildIndexSettings(), JsonOptions);
+
+    private static object NgramText() => new {
+        type = "text",
+        analyzer = "lowercase_analyzer",
+        fields = new {
+            ngram = new {
+                type = "text",
+                analyzer = "ngram_analyzer",
+                index_options = "docs",
+                norms = false
+            }
+        }
+    };
+
+    private static object UnboundedKeyword() => new {
+        type = "keyword",
+        ignore_above = UnboundedKeywordLimit
+    };
+
+    private static object SortableText() => new {
+        type = "text",
+        analyzer = "standard",
+        fields = new {
+            keyword = new { type = "keyword" }
+        }
+    };
+
     private static object BuildIndexSettings() {
         return new {
             settings = new {
@@ -316,12 +398,6 @@ public sealed class ElasticsearchIndexService : IElasticsearchIndexService {
                             tokenizer = "ngram_tokenizer",
                             filter = new[] { "lowercase" }
                         },
-                        // Ukrainian analyzer for morphology
-                        ukrainian_analyzer = new {
-                            type = "custom",
-                            tokenizer = "standard",
-                            filter = new[] { "lowercase", "ukrainian_stemmer" }
-                        },
                         // Simple lowercase analyzer
                         lowercase_analyzer = new {
                             type = "custom",
@@ -337,16 +413,11 @@ public sealed class ElasticsearchIndexService : IElasticsearchIndexService {
                             max_gram = 15,
                             token_chars = new[] { "letter", "digit" }
                         }
-                    },
-                    filter = new {
-                        ukrainian_stemmer = new {
-                            type = "stemmer",
-                            language = "russian" // Elasticsearch doesn't have Ukrainian, Russian is closest
-                        }
                     }
                 }
             },
             mappings = new {
+                dynamic = false,
                 _meta = new { schemaVersion = IndexSchemaVersion },
                 properties = new {
                     id = new { type = "long" },
@@ -354,153 +425,43 @@ public sealed class ElasticsearchIndexService : IElasticsearchIndexService {
 
                     // Vendor code - exact and substring
                     vendorCode = new { type = "keyword" },
-                    vendorCodeClean = new {
-                        type = "text",
-                        analyzer = "lowercase_analyzer",
-                        fields = new {
-                            ngram = new {
-                                type = "text",
-                                analyzer = "ngram_analyzer"
-                            }
-                        }
-                    },
+                    vendorCodeClean = NgramText(),
 
-                    // Names - full text, morphology, and substring
-                    name = new {
-                        type = "text",
-                        analyzer = "standard",
-                        fields = new {
-                            keyword = new { type = "keyword" },
-                            ukrainian = new {
-                                type = "text",
-                                analyzer = "ukrainian_analyzer"
-                            }
-                        }
-                    },
-                    nameUA = new {
-                        type = "text",
-                        analyzer = "standard",
-                        fields = new {
-                            keyword = new { type = "keyword" },
-                            ukrainian = new {
-                                type = "text",
-                                analyzer = "ukrainian_analyzer"
-                            }
-                        }
-                    },
+                    // Names - full text and substring
+                    name = SortableText(),
+                    nameUA = SortableText(),
 
                     // Search names (no spaces) - for PATINDEX-like matching
-                    searchName = new {
-                        type = "text",
-                        analyzer = "lowercase_analyzer",
-                        fields = new {
-                            ngram = new {
-                                type = "text",
-                                analyzer = "ngram_analyzer"
-                            }
-                        }
-                    },
-                    searchNameUA = new {
-                        type = "text",
-                        analyzer = "lowercase_analyzer",
-                        fields = new {
-                            ngram = new {
-                                type = "text",
-                                analyzer = "ngram_analyzer"
-                            }
-                        }
-                    },
+                    searchName = NgramText(),
+                    searchNameUA = NgramText(),
 
                     // Descriptions
-                    description = new {
-                        type = "text",
-                        analyzer = "standard",
-                        fields = new {
-                            ukrainian = new {
-                                type = "text",
-                                analyzer = "ukrainian_analyzer"
-                            }
-                        }
-                    },
-                    descriptionUA = new {
-                        type = "text",
-                        analyzer = "standard",
-                        fields = new {
-                            ukrainian = new {
-                                type = "text",
-                                analyzer = "ukrainian_analyzer"
-                            }
-                        }
-                    },
-                    searchDescription = new {
-                        type = "text",
-                        analyzer = "lowercase_analyzer",
-                        fields = new {
-                            ngram = new {
-                                type = "text",
-                                analyzer = "ngram_analyzer"
-                            }
-                        }
-                    },
-                    searchDescriptionUA = new {
-                        type = "text",
-                        analyzer = "lowercase_analyzer",
-                        fields = new {
-                            ngram = new {
-                                type = "text",
-                                analyzer = "ngram_analyzer"
-                            }
-                        }
-                    },
+                    description = new { type = "text", analyzer = "standard" },
+                    descriptionUA = new { type = "text", analyzer = "standard" },
+                    searchDescription = NgramText(),
+                    searchDescriptionUA = NgramText(),
 
                     // Original numbers - exact and substring
                     mainOriginalNumber = new { type = "keyword" },
-                    mainOriginalNumberClean = new {
-                        type = "text",
-                        analyzer = "lowercase_analyzer",
-                        fields = new {
-                            ngram = new {
-                                type = "text",
-                                analyzer = "ngram_analyzer"
-                            }
-                        }
-                    },
-                    originalNumbers = new { type = "keyword" },
-                    originalNumbersClean = new {
-                        type = "text",
-                        analyzer = "lowercase_analyzer",
-                        fields = new {
-                            ngram = new {
-                                type = "text",
-                                analyzer = "ngram_analyzer"
-                            }
-                        }
-                    },
+                    mainOriginalNumberClean = NgramText(),
+                    originalNumbers = UnboundedKeyword(),
+                    originalNumbersClean = NgramText(),
 
                     // Size
                     size = new { type = "keyword" },
-                    sizeClean = new {
-                        type = "text",
-                        analyzer = "lowercase_analyzer",
-                        fields = new {
-                            ngram = new {
-                                type = "text",
-                                analyzer = "ngram_analyzer"
-                            }
-                        }
-                    },
+                    sizeClean = NgramText(),
 
                     // Product details
-                    packingStandard = new { type = "keyword" },
-                    orderStandard = new { type = "keyword" },
-                    ucgfea = new { type = "keyword" },
-                    volume = new { type = "keyword" },
+                    packingStandard = UnboundedKeyword(),
+                    orderStandard = UnboundedKeyword(),
+                    ucgfea = UnboundedKeyword(),
+                    volume = UnboundedKeyword(),
                     top = new { type = "keyword" },
                     weight = new { type = "float" },
                     hasAnalogue = new { type = "boolean" },
                     hasComponent = new { type = "boolean" },
                     hasImage = new { type = "boolean" },
-                    image = new { type = "keyword" },
+                    image = UnboundedKeyword(),
                     measureUnitId = new { type = "long" },
 
                     // Availability
@@ -521,6 +482,10 @@ public sealed class ElasticsearchIndexService : IElasticsearchIndexService {
                     slugNetUid = new { type = "keyword" },
                     slugUrl = new { type = "keyword" },
                     slugLocale = new { type = "keyword" },
+
+                    retailPrice = new { type = "float" },
+                    retailPriceVat = new { type = "float" },
+                    retailCurrencyCode = new { type = "keyword" },
 
                     updatedAt = new { type = "date" }
                 }

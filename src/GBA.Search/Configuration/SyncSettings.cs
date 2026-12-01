@@ -9,7 +9,7 @@ public sealed class SyncSettings {
     public bool Enabled { get; set; } = true;
     public bool UseAliasSwap { get; set; }
     public bool CleanupOldCollections { get; set; } = true;
-    public int CollectionsToKeep { get; set; } = 2;
+    public int CollectionsToKeep { get; set; } = 1;
 
     /// <summary>Index is considered stale (logged as a warning, reported by /health) once the
     /// watermark is older than this many seconds.</summary>
