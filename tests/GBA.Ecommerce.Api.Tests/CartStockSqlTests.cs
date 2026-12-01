@@ -534,6 +534,27 @@ public sealed class CartStockSqlTests(CheckoutSqlFixture fixture) {
         }
     }
 
+    [Theory]
+    [InlineData(0d)]
+    [InlineData(-2d)]
+    [InlineData(double.NaN)]
+    [InlineData(100001d)]
+    public async Task Order_totals_reject_an_impossible_quantity_as_quantity_invalid(double quantity) {
+        if (!Ready(out CartScenario scenario)) return;
+
+        ShopRejectionException guest = await Assert.ThrowsAsync<ShopRejectionException>(() =>
+            NewOrderService().DynamicallyCalculateTotalPrices(
+                new Order { OrderItems = new List<OrderItem> { NewLine(scenario.ProductNetUid, quantity) } },
+                Guid.Empty));
+        ShopRejectionException signedIn = await Assert.ThrowsAsync<ShopRejectionException>(() =>
+            NewOrderService().DynamicallyCalculateTotalPrices(
+                new Order { OrderItems = new List<OrderItem> { NewLine(scenario.ProductNetUid, quantity) } },
+                scenario.Shoppers[0].ClientNetUid));
+
+        Assert.Same(ShopRejection.QuantityInvalid, guest.Rejection);
+        Assert.Same(ShopRejection.QuantityInvalid, signedIn.Rejection);
+    }
+
     [Fact]
     public async Task The_profile_card_of_a_real_client_keeps_its_agreement_and_loses_erp_only_data() {
         if (!Ready(out CartScenario scenario)) return;

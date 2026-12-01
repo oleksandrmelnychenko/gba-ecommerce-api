@@ -269,9 +269,9 @@ public sealed class OrderService : IOrderService {
         Storage storage,
         ClientAgreement retailAgreement,
         OrderItem orderItem) {
-        if (orderItem == null || !double.IsFinite(orderItem.Qty) ||
-            orderItem.Qty <= 0 || orderItem.Qty > 100000)
-            throw new ArgumentException("Order item quantity is invalid.");
+        if (orderItem == null)
+            throw new ArgumentException("Order item is invalid.");
+        ShopQuantities.Require(orderItem.Qty);
 
         bool withVat = retailAgreement.Agreement.WithVATAccounting;
         IGetSingleProductRepository productRepository = _productRepositoriesFactory
@@ -337,9 +337,9 @@ public sealed class OrderService : IOrderService {
         IDbConnection connection,
         ClientAgreement clientAgreement,
         OrderItem orderItem) {
-        if (orderItem == null || !double.IsFinite(orderItem.Qty) ||
-            orderItem.Qty <= 0 || orderItem.Qty > 100000)
+        if (orderItem == null)
             throw new ArgumentException("Order item is invalid.");
+        ShopQuantities.Require(orderItem.Qty);
 
         IGetSingleProductRepository productRepository = _productRepositoriesFactory
             .NewGetSingleProductRepository(connection);

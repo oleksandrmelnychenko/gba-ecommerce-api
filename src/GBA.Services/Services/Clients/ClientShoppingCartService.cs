@@ -83,9 +83,9 @@ public sealed class ClientShoppingCartService : IClientShoppingCartService {
         IDbConnection connection,
         ClientAgreement clientAgreement,
         OrderItem orderItem) {
-        if (orderItem == null || !double.IsFinite(orderItem.Qty) ||
-            orderItem.Qty <= 0 || orderItem.Qty > 100000)
-            throw new ArgumentException("Order item quantity is invalid.");
+        if (orderItem == null)
+            throw new ArgumentException("Order item is invalid.");
+        ShopQuantities.Require(orderItem.Qty);
 
         IGetSingleProductRepository productRepository =
             _productRepositoriesFactory.NewGetSingleProductRepository(connection);
@@ -205,7 +205,7 @@ public sealed class ClientShoppingCartService : IClientShoppingCartService {
             throw new ArgumentException("Existing OrderItem is not valid input for current request.");
         if (orderItem.ProductId.Equals(0) && orderItem.Product == null)
             throw new ArgumentException("Product need to be specified.");
-        if (orderItem.Qty.Equals(0)) throw new Exception("You need to specify Qty of product that will be added.");
+        ShopQuantities.Require(orderItem.Qty);
 
         CartInputSnapshot input = new(new[] { orderItem });
         CheckoutRequest ledgerRequest = CartLedgerRequest(
@@ -257,6 +257,7 @@ public sealed class ClientShoppingCartService : IClientShoppingCartService {
             .ToList();
         if (requested.Count > 100)
             throw new ArgumentException("Between 1 and 100 order items can be added at once.");
+        foreach (OrderItem orderItem in requested) ShopQuantities.Require(orderItem.Qty);
         if (requested.Count == 0) return Task.FromResult(new List<OrderItem>());
 
         CartInputSnapshot input = new(requested);
@@ -524,13 +525,12 @@ public sealed class ClientShoppingCartService : IClientShoppingCartService {
     public Task<Tuple<bool, string>> VerifyProductAvailability(OrderItem orderItem) {
         using IDbConnection connection = _connectionFactory.NewSqlConnection();
             if (orderItem == null)
-                throw new Exception("OrderItem can not be empty.");
+                throw new ArgumentException("OrderItem can not be empty.");
             if (!orderItem.IsNew())
-                throw new Exception("Existing OrderItem is not valid input for current request.");
+                throw new ArgumentException("Existing OrderItem is not valid input for current request.");
             if (orderItem.ProductId.Equals(0) && orderItem.Product == null)
-                throw new Exception("Product need to be specified.");
-            if (!double.IsFinite(orderItem.Qty) || orderItem.Qty <= 0 || orderItem.Qty > 100000)
-                throw new ArgumentException("Order item quantity is invalid.");
+                throw new ArgumentException("Product need to be specified.");
+            ShopQuantities.Require(orderItem.Qty);
 
             IClientAgreementRepository clientAgreementRepository = _clientRepositoriesFactory.NewClientAgreementRepository(connection);
 
@@ -940,9 +940,9 @@ public sealed class ClientShoppingCartService : IClientShoppingCartService {
     }
 
     private static void ValidateRequestedQuantity(OrderItem orderItem) {
-        if (!double.IsFinite(orderItem.Qty) || orderItem.Qty > 100000 ||
-            !double.IsFinite(orderItem.OverLordQty) || orderItem.OverLordQty > 100000)
-            throw new ArgumentException("Order item quantity is invalid.");
+        ShopQuantities.Require(orderItem.Qty);
+        if (!double.IsFinite(orderItem.OverLordQty) || orderItem.OverLordQty > ShopQuantities.Maximum)
+            throw new ShopRejectionException(ShopRejection.QuantityInvalid, ShopQuantities.InvalidMessage);
     }
 
     private void QueueAvailabilitySync(Guid productNetId) {
