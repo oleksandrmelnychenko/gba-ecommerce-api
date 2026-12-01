@@ -19,11 +19,14 @@ internal sealed class SearchIndexHealthCheck(
             ["ready"] = snapshot.Ready,
             ["stale"] = snapshot.Stale,
             ["lastSyncUtc"] = snapshot.LastSyncUtc?.ToString("O") ?? string.Empty,
-            ["lagSeconds"] = snapshot.LagSeconds ?? -1
+            ["lagSeconds"] = snapshot.LagSeconds ?? -1,
+            ["retailConfigurationMissing"] = snapshot.RetailConfigurationMissing
         };
 
         if (snapshot.Ready) {
-            return HealthCheckResult.Healthy(data: data);
+            return snapshot.RetailConfigurationMissing
+                ? HealthCheckResult.Degraded(snapshot.Warning, data: data)
+                : HealthCheckResult.Healthy(data: data);
         }
 
         string description = snapshot.Error ??

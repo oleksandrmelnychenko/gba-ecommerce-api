@@ -113,14 +113,29 @@ public sealed class PriceCacheServiceTests {
     }
 
     [Fact]
-    public async Task The_search_sync_invalidates_every_clients_prices() {
+    public async Task A_price_change_seen_by_the_search_sync_invalidates_every_clients_prices() {
+        Moq.Mock<IPriceCacheService> prices = new();
+        Moq.Mock<Microsoft.AspNetCore.OutputCaching.IOutputCacheStore> outputCache = new();
+        GBA.Ecommerce.Background.OutputCacheSearchInvalidator invalidator = new(outputCache.Object, prices.Object);
+
+        await invalidator.InvalidatePricesAsync(CancellationToken.None);
+
+        prices.Verify(cache => cache.InvalidateAll(), Moq.Times.Once);
+        prices.Verify(cache => cache.InvalidateForClient(Moq.It.IsAny<Guid>()), Moq.Times.Never);
+        outputCache.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task A_catalogue_change_seen_by_the_search_sync_evicts_the_catalogue_pages_and_keeps_prices() {
         Moq.Mock<IPriceCacheService> prices = new();
         Moq.Mock<Microsoft.AspNetCore.OutputCaching.IOutputCacheStore> outputCache = new();
         GBA.Ecommerce.Background.OutputCacheSearchInvalidator invalidator = new(outputCache.Object, prices.Object);
 
         await invalidator.InvalidateProductsAsync(CancellationToken.None);
 
-        prices.Verify(cache => cache.InvalidateAll(), Moq.Times.Once);
-        prices.Verify(cache => cache.InvalidateForClient(Moq.It.IsAny<Guid>()), Moq.Times.Never);
+        outputCache.Verify(
+            cache => cache.EvictByTagAsync("products", Moq.It.IsAny<CancellationToken>()),
+            Moq.Times.Once);
+        prices.VerifyNoOtherCalls();
     }
 }

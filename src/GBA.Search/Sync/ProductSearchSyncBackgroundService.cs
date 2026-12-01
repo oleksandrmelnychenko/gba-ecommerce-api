@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.Net.Http;
 using System.Net.Sockets;
 using System.Threading;
@@ -24,18 +25,33 @@ public sealed class ProductSearchSyncBackgroundService : BackgroundService {
     private readonly SyncSettings _settings;
     private readonly ElasticsearchTimeoutRetry _timeoutRetry;
     private readonly ILogger<ProductSearchSyncBackgroundService> _log;
+    private readonly TimeProvider _timeProvider;
 
-    private DateOnly? _lastFullRebuildDate;
+    private static readonly TimeSpan FullRebuildRetryDelay = TimeSpan.FromMinutes(10);
+    private DateTime _fullRebuildRetryAfterUtc = DateTime.MinValue;
 
     public ProductSearchSyncBackgroundService(
         IServiceScopeFactory scopeFactory,
         IOptions<SyncSettings> settings,
         IOptions<ElasticsearchSettings> elasticsearchSettings,
-        ILogger<ProductSearchSyncBackgroundService> logger) {
+        ILogger<ProductSearchSyncBackgroundService> logger,
+        TimeProvider? timeProvider = null) {
         _scopeFactory = scopeFactory;
         _settings = settings.Value;
         _timeoutRetry = new ElasticsearchTimeoutRetry(elasticsearchSettings.Value, logger);
         _log = logger;
+        _timeProvider = timeProvider ?? TimeProvider.System;
+    }
+
+    internal static bool IsFullRebuildDue(
+        DateTime nowUtc,
+        int rebuildHour,
+        DateTime? lastFullRebuildStartUtc,
+        DateTime retryAfterUtc) {
+        if (nowUtc.Hour != rebuildHour || nowUtc < retryAfterUtc) return false;
+
+        DateTime rebuildHourStartUtc = nowUtc.Date.AddHours(rebuildHour);
+        return lastFullRebuildStartUtc is not { } last || last < rebuildHourStartUtc;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken) {
@@ -46,6 +62,8 @@ public sealed class ProductSearchSyncBackgroundService : BackgroundService {
 
         // Give the host time to finish starting before the first (possibly heavy) sync.
         if (!await DelayAsync(TimeSpan.FromSeconds(10), stoppingToken)) return;
+
+        await RemoveLegacyStateAsync(stoppingToken);
 
         TimeSpan interval = TimeSpan.FromSeconds(Math.Max(5, _settings.IncrementalIntervalSeconds));
         _log.LogInformation(
@@ -68,8 +86,19 @@ public sealed class ProductSearchSyncBackgroundService : BackgroundService {
         }
     }
 
-    private async Task RunOnceAsync(CancellationToken ct) {
-        bool fullRebuildDue = IsFullRebuildDue(DateTime.UtcNow);
+    internal async Task RemoveLegacyStateAsync(CancellationToken ct) {
+        try {
+            using IServiceScope scope = _scopeFactory.CreateScope();
+            await scope.ServiceProvider.GetRequiredService<ISearchSyncStateStore>().DeleteLegacyDocumentsAsync(ct);
+        } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
+            throw;
+        } catch (Exception exception) {
+            _log.LogWarning(exception, "Legacy search sync state documents could not be removed");
+        }
+    }
+
+    internal async Task RunOnceAsync(CancellationToken ct) {
+        DateTime now = _timeProvider.GetUtcNow().UtcDateTime;
 
         using IServiceScope scope = _scopeFactory.CreateScope();
         IServiceProvider provider = scope.ServiceProvider;
@@ -80,7 +109,7 @@ public sealed class ProductSearchSyncBackgroundService : BackgroundService {
         DateTime watermark = await _timeoutRetry.ExecuteAsync(
             "sync watermark read", state.GetWatermarkAsync, ct, IsTransientWatermarkReadFailure);
         if (watermark != DateTime.MinValue) {
-            double lagSeconds = (DateTime.UtcNow - watermark).TotalSeconds;
+            double lagSeconds = (now - watermark).TotalSeconds;
             if (lagSeconds > _settings.LagWarningSeconds) {
                 _log.LogWarning(
                     "Search index stale: {LagSeconds:0}s since last successful sync (watermark {Watermark:o}, SLA {Sla}s)",
@@ -88,18 +117,34 @@ public sealed class ProductSearchSyncBackgroundService : BackgroundService {
             }
         }
 
+        bool fullRebuildDue = now.Hour == _settings.FullRebuildHour
+                              && IsFullRebuildDue(
+                                  now,
+                                  _settings.FullRebuildHour,
+                                  await ReadLastFullRebuildStartAsync(state, ct),
+                                  _fullRebuildRetryAfterUtc);
+
         IElasticsearchSyncService sync = provider.GetRequiredService<IElasticsearchSyncService>();
 
         SyncResult result = fullRebuildDue
             ? await sync.FullRebuildAsync(ct)
             : await sync.IncrementalSyncAsync(ct);
 
-        if (result.Success) {
-            if (fullRebuildDue) _lastFullRebuildDate = DateOnly.FromDateTime(DateTime.UtcNow);
-        } else {
-            _log.LogWarning("Product search {Kind} sync failed: {Error}",
-                fullRebuildDue ? "full" : "incremental", result.Error);
+        if (result.Success) return;
+
+        if (fullRebuildDue) {
+            _fullRebuildRetryAfterUtc = now.Add(FullRebuildRetryDelay);
         }
+
+        _log.LogWarning("Product search {Kind} sync failed: {Error}",
+            fullRebuildDue ? "full" : "incremental", result.Error);
+    }
+
+    private static async Task<DateTime?> ReadLastFullRebuildStartAsync(ISearchSyncStateStore state, CancellationToken ct) {
+        string? recorded = await state.GetMarkerAsync(SearchSyncMarkers.LastFullRebuild, ct);
+        return DateTime.TryParse(recorded, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTime start)
+            ? start.ToUniversalTime()
+            : null;
     }
 
     private static bool IsTransientWatermarkReadFailure(Exception exception) {
@@ -110,11 +155,6 @@ public sealed class ProductSearchSyncBackgroundService : BackgroundService {
                 SocketErrorCode: SocketError.TryAgain or SocketError.WouldBlock or SocketError.ConnectionRefused
             }
         };
-    }
-
-    private bool IsFullRebuildDue(DateTime nowUtc) {
-        DateOnly today = DateOnly.FromDateTime(nowUtc);
-        return nowUtc.Hour == _settings.FullRebuildHour && _lastFullRebuildDate != today;
     }
 
     private static async Task<bool> DelayAsync(TimeSpan delay, CancellationToken ct) {

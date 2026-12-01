@@ -122,9 +122,6 @@ namespace GBA.Ecommerce;
 
 public class Startup {
     private const string _corsPolicy = "CorsPolicy";
-    private const int _maxCachedSearchLimit = 100;
-    private const int _maxCachedSearchOffset = 5000;
-    private const int _maxCachedSearchTermLength = 128;
 
     private readonly IWebHostEnvironment _environment;
 
@@ -210,15 +207,6 @@ public class Startup {
             options.SizeLimit = 256 * 1024 * 1024;
             options.MaximumBodySize = 4 * 1024 * 1024;
             options.UseCaseSensitivePaths = false;
-
-            options.AddPolicy("AnonymousProductSearch", builder => builder
-                .With(IsAnonymousGetRequest)
-                .With(IsCacheableSearchQuery)
-                .Expire(TimeSpan.FromMinutes(2))
-                .SetVaryByRouteValue("culture")
-                .SetVaryByQuery("value", "query", "limit", "offset", "withVat")
-                .Tag("products")
-                .SetLocking(true));
 
             options.AddPolicy("ProductSeoIndex", builder => builder
                 .With(IsAnonymousGetRequest)
@@ -371,7 +359,11 @@ public class Startup {
 
         // Price caching for logged-in users
         services.AddSingleton<IPriceCacheService, PriceCacheService>();
-        services.AddSingleton<GBA.Common.Search.ISearchCacheInvalidator, GBA.Ecommerce.Background.OutputCacheSearchInvalidator>();
+        services.AddSingleton<GBA.Ecommerce.Background.OutputCacheSearchInvalidator>();
+        services.AddSingleton<GBA.Common.Search.ISearchCacheInvalidator>(provider =>
+            provider.GetRequiredService<GBA.Ecommerce.Background.OutputCacheSearchInvalidator>());
+        services.AddSingleton<GBA.Search.Sync.ISearchPriceCacheInvalidator>(provider =>
+            provider.GetRequiredService<GBA.Ecommerce.Background.OutputCacheSearchInvalidator>());
         services.AddHostedService<GBA.Ecommerce.Background.RetailPricingContextMonitor>();
 
         services.AddScoped<ISqlContextFactory, SqlContextFactory>();
@@ -472,12 +464,13 @@ public class Startup {
                         checks = report.Entries.Select(e => new {
                             name = e.Key,
                             status = e.Value.Status.ToString(),
+                            description = e.Value.Description,
                             duration = e.Value.Duration.TotalMilliseconds
                         })
                     });
                     await context.Response.WriteAsync(result);
                 }
-            }).AllowAnonymous();
+            }).AllowAnonymous().WithMetadata(new LogSuccessAtDebugAttribute());
         });
     }
 
@@ -626,32 +619,6 @@ public class Startup {
                && !request.Headers.ContainsKey(HeaderNames.Cookie);
     }
 
-    private static bool IsCacheableSearchQuery(OutputCacheContext context) {
-        IQueryCollection query = context.HttpContext.Request.Query;
-
-        string? term = query.TryGetValue("value", out var value)
-            ? value.FirstOrDefault()
-            : query.TryGetValue("query", out var searchQuery)
-                ? searchQuery.FirstOrDefault()
-                : null;
-
-        return !string.IsNullOrWhiteSpace(term)
-               && term.Length <= _maxCachedSearchTermLength
-               && QueryIntAtMost(query, "limit", _maxCachedSearchLimit)
-               && QueryIntAtMost(query, "offset", _maxCachedSearchOffset);
-    }
-
-    private static bool QueryIntAtMost(IQueryCollection query, string key, int maxValue) {
-        if (!query.TryGetValue(key, out var values)) return true;
-
-        string? value = values.FirstOrDefault();
-        if (string.IsNullOrWhiteSpace(value)) return true;
-
-        return int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed)
-               && parsed >= 0
-               && parsed <= maxValue;
-    }
-
     /// <summary>
     /// Rate-limit partition key. It has to identify the CALLER, not the hop in front of it.
     ///
@@ -673,8 +640,8 @@ public class Startup {
     internal static string GetClientPartitionKey(HttpContext context) {
         IPAddress? remoteIp = context.Connection.RemoteIpAddress;
 
-        if (IsPrivateOrLoopback(remoteIp)) {
-            string? forwardedIp = GetFirstHeaderIp(context, "X-Forwarded-For");
+        if (RequestClientAddress.IsPrivateOrLoopback(remoteIp)) {
+            string? forwardedIp = RequestClientAddress.GetForwardedFor(context);
 
             if (!string.IsNullOrWhiteSpace(forwardedIp)) {
                 return forwardedIp;
@@ -682,34 +649,6 @@ public class Startup {
         }
 
         return remoteIp?.ToString() ?? "unknown";
-    }
-
-    private static string? GetFirstHeaderIp(HttpContext context, string headerName) {
-        string? value = context.Request.Headers[headerName].FirstOrDefault();
-        if (string.IsNullOrWhiteSpace(value)) return null;
-
-        string first = value.Split(',')[0].Trim();
-        return IPAddress.TryParse(first, out IPAddress? ipAddress) ? ipAddress.ToString() : null;
-    }
-
-    private static bool IsPrivateOrLoopback(IPAddress? address) {
-        if (address is null) return false;
-        if (IPAddress.IsLoopback(address)) return true;
-
-        if (address.IsIPv4MappedToIPv6) {
-            address = address.MapToIPv4();
-        }
-
-        byte[] bytes = address.GetAddressBytes();
-        return address.AddressFamily switch {
-            System.Net.Sockets.AddressFamily.InterNetwork =>
-                bytes[0] == 10 ||
-                bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31 ||
-                bytes[0] == 192 && bytes[1] == 168,
-            System.Net.Sockets.AddressFamily.InterNetworkV6 =>
-                bytes[0] == 0xfd || bytes[0] == 0xfc,
-            _ => false
-        };
     }
 
     private void ConfigureRequestLocalization(IApplicationBuilder app) {

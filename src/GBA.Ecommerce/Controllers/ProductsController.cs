@@ -36,6 +36,7 @@ public sealed class ProductsController(
     private const int _defaultSearchLimit = 20;
     private const int _maxSearchLimit = 100;
     private const int _maxSearchOffset = 5000;
+    private const string _searchRetryAfterSeconds = "5";
     private const int _defaultSeoIndexLimit = 1000;
     private const int _maxSeoIndexLimit = 5000;
 
@@ -47,16 +48,24 @@ public sealed class ProductsController(
     }
 
     private async Task<IActionResult> SearchWithElasticsearchAsync(string value, long limit, long offset, int withVat, CancellationToken cancellationToken) {
-        if (string.IsNullOrWhiteSpace(value))
+        if (string.IsNullOrWhiteSpace(value) || offset > _maxSearchOffset)
             return Ok(SuccessResponseBody(new List<ProtectedSearchProduct>()));
 
         Guid userNetId = GetUserNetId();
         string locale = RouteData.Values["culture"]?.ToString() ?? "uk";
 
         int esLimit = limit <= 0 ? _defaultSearchLimit : (int)Math.Min(limit, _maxSearchLimit);
-        int esOffset = offset < 0 ? 0 : (int)Math.Min(offset, _maxSearchOffset);
+        int esOffset = offset < 0 ? 0 : (int)offset;
 
-        ProductSearchResultWithDocs searchResult = await esSearchService.SearchWithDocsAsync(value, locale, esLimit, esOffset, cancellationToken);
+        ProductSearchResultWithDocs searchResult;
+        try {
+            searchResult = await esSearchService.SearchWithDocsAsync(value, locale, esLimit, esOffset, cancellationToken);
+        } catch (SearchBackendUnavailableException) {
+            Response.Headers.RetryAfter = _searchRetryAfterSeconds;
+            return StatusCode(
+                (int)HttpStatusCode.ServiceUnavailable,
+                ErrorResponseBody("Search is temporarily unavailable.", HttpStatusCode.ServiceUnavailable));
+        }
 
         if (searchResult.Documents.Count == 0)
             return Ok(SuccessResponseBody(new List<ProtectedSearchProduct>()));

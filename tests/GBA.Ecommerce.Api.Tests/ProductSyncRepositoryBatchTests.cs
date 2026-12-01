@@ -2,32 +2,29 @@ using GBA.Search.Sync;
 
 namespace GBA.Ecommerce.Api.Tests;
 
-/// <summary>
-/// Verifies that targeted Elasticsearch refreshes stay below SQL Server's parameter limit.
-/// </summary>
 public sealed class ProductSyncRepositoryBatchTests {
-    /// <summary>
-    /// Ensures large, duplicate input sets are de-duplicated and split into safe SQL batches.
-    /// </summary>
     [Fact]
-    public void Product_ids_are_partitioned_below_the_sql_server_parameter_limit() {
-        List<long> ids = Enumerable
-            .Range(1, ProductSyncRepository.SqlParameterBatchSize * 2 + 505)
-            .Select(value => (long)value)
-            .Concat([1, 2, 3])
-            .ToList();
+    public void Product_ids_are_sent_as_one_deduplicated_json_array() {
+        Assert.Equal("[3,1,2]", ProductSyncRepository.SerializeIds([3, 1, 3, 2, 1]));
+        Assert.Equal("[]", ProductSyncRepository.SerializeIds([]));
+    }
 
-        long[][] batches = ProductSyncRepository.PartitionProductIds(ids).ToArray();
+    [Fact]
+    public void Original_numbers_are_read_in_a_stable_order_so_unchanged_documents_compare_equal() {
+        Assert.EndsWith(
+            "ORDER BY pon.ProductID, pon.ID",
+            ProductSyncRepository.OriginalNumbersByProductIdsSql,
+            StringComparison.Ordinal);
+    }
 
-        Assert.Equal(3, batches.Length);
-        Assert.All(
-            batches,
-            batch => Assert.InRange(
-                batch.Length,
-                1,
-                ProductSyncRepository.SqlParameterBatchSize));
-        Assert.Equal(
-            ids.Distinct().OrderBy(id => id),
-            batches.SelectMany(batch => batch).OrderBy(id => id));
+    [Fact]
+    public void Product_ids_are_read_from_a_single_json_parameter() {
+        foreach (string sql in new[] {
+                     ProductSyncRepository.ProductsByIdsSql,
+                     ProductSyncRepository.OriginalNumbersByProductIdsSql
+                 }) {
+            Assert.Contains("OPENJSON(@IdsJson)", sql, StringComparison.Ordinal);
+            Assert.DoesNotContain(" IN @", sql, StringComparison.Ordinal);
+        }
     }
 }

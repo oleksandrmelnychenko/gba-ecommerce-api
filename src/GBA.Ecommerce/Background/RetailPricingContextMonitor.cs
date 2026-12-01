@@ -1,5 +1,6 @@
 using System;
 using System.Data.Common;
+using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
 using GBA.Ecommerce.Hubs;
@@ -7,6 +8,7 @@ using GBA.Services.Services.Products;
 using GBA.Services.Services.Products.Contracts;
 using Microsoft.AspNetCore.OutputCaching;
 using Microsoft.AspNetCore.SignalR;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -22,9 +24,20 @@ public sealed class RetailPricingContextMonitor(
     IPriceCacheService priceCacheService,
     IOutputCacheStore outputCacheStore,
     IHubContext<StorefrontHub> hubContext,
-    ILogger<RetailPricingContextMonitor> logger) : BackgroundService {
-    private static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(3);
+    ILogger<RetailPricingContextMonitor> logger,
+    IConfiguration configuration) : BackgroundService {
+    internal const string PollIntervalSetting = "RetailPricingContext:PollIntervalSeconds";
+    internal static readonly TimeSpan DefaultPollInterval = TimeSpan.FromSeconds(15);
     internal const int PersistentDatabaseFailureThreshold = 5;
+
+    private readonly TimeSpan _pollInterval = ResolvePollInterval(configuration);
+
+    internal static TimeSpan ResolvePollInterval(IConfiguration configuration) {
+        return int.TryParse(configuration[PollIntervalSetting], NumberStyles.Integer, CultureInfo.InvariantCulture, out int seconds)
+               && seconds > 0
+            ? TimeSpan.FromSeconds(seconds)
+            : DefaultPollInterval;
+    }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken) {
         string? previousCacheKey = null;
@@ -75,7 +88,7 @@ public sealed class RetailPricingContextMonitor(
                     "Failed to monitor the storefront pricing context.");
             }
 
-            await Task.Delay(PollInterval, stoppingToken);
+            await Task.Delay(_pollInterval, stoppingToken);
         }
     }
 

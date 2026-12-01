@@ -22,9 +22,9 @@ using Moq;
 
 namespace GBA.Ecommerce.Api.Tests;
 
-public sealed class ElasticsearchSyncSafetyTests {
+public sealed partial class ElasticsearchSyncSafetyTests {
     public ElasticsearchSyncSafetyTests() {
-        ElasticsearchSyncService.ResetForcedRebuildBackoff();
+        ElasticsearchSyncService.ResetProcessState();
     }
 
     [Theory]
@@ -96,7 +96,7 @@ public sealed class ElasticsearchSyncSafetyTests {
             await worker.StopAsync(CancellationToken.None);
         }
 
-        Assert.Equal(expectedErrors + 1, iterations);
+        Assert.Equal(expectedErrors + 2, iterations);
         Assert.Equal(expectedErrors, logger.Count(LogLevel.Error));
         var failures = logger.Entries.Where(entry => entry.Exception != null).ToList();
         Assert.Equal(failedReads, failures.Count);
@@ -447,12 +447,15 @@ public sealed class ElasticsearchSyncSafetyTests {
         };
         TestSearchCacheInvalidator cache = new() { FailuresRemaining = 1 };
         CollectingLogger<ElasticsearchSyncService> logger = new();
+        SuccessfulElasticsearchHandler handler = new();
+        handler.Seed(42);
         ElasticsearchSyncService service = CreateSyncService(
             repository,
             state,
             cache,
             logger,
-            maxRetries: 0);
+            maxRetries: 0,
+            handler);
 
         SyncResult first = await service.IncrementalSyncAsync();
         SyncResult second = await service.IncrementalSyncAsync();
@@ -756,24 +759,40 @@ public sealed class ElasticsearchSyncSafetyTests {
     }
 
     [Fact]
-    public void ValidateBulkResponse_AllowsIdempotentMissingDelete() {
+    public void ValidateBulkResponse_CountsOnlyDeletesThatRemovedADocument() {
         const string response = """
             {
-              "errors": true,
+              "errors": false,
               "items": [
-                { "delete": { "status": 200 } },
+                { "delete": { "status": 200, "result": "deleted" } },
                 { "delete": { "status": 404, "result": "not_found" } }
               ]
             }
             """;
 
-        int processed = ElasticsearchSyncService.ValidateBulkResponse(
+        int deleted = ElasticsearchSyncService.ValidateBulkResponse(
             response,
             "delete",
             2,
             allowNotFound: true);
 
-        Assert.Equal(2, processed);
+        Assert.Equal(1, deleted);
+    }
+
+    [Fact]
+    public void ValidateBulkResponse_CountsOnlyUpsertsThatChangedADocument() {
+        const string response = """
+            {
+              "errors": false,
+              "items": [
+                { "update": { "status": 201, "result": "created" } },
+                { "update": { "status": 200, "result": "updated" } },
+                { "update": { "status": 200, "result": "noop" } }
+              ]
+            }
+            """;
+
+        Assert.Equal(2, ElasticsearchSyncService.ValidateBulkResponse(response, "update", 3));
     }
 
     [Fact]
@@ -787,6 +806,7 @@ public sealed class ElasticsearchSyncSafetyTests {
             IndexedIds = [1, 2, 3, 10, 11]
         };
         SuccessfulElasticsearchHandler handler = new();
+        handler.Seed(1, 2, 3, 10, 11);
         TestSearchSyncStateStore state = new() {
             Watermark = DateTime.UtcNow.AddMinutes(-1),
             SourceFingerprint = repository.Fingerprint
@@ -930,7 +950,7 @@ public sealed class ElasticsearchSyncSafetyTests {
     }
 
     [Fact]
-    public async Task IncrementalSync_ChangedRetailConfiguration_ReindexesEveryLiveProductOnce() {
+    public async Task IncrementalSync_ChangedRetailConfiguration_RebuildsThroughTheAliasSwap() {
         TestProductSyncRepository repository = new() {
             LiveIds = [10, 11, 12],
             RetailSignature = "retail-b",
@@ -941,30 +961,67 @@ public sealed class ElasticsearchSyncSafetyTests {
             SourceFingerprint = repository.Fingerprint,
             RetailSignature = "retail-a"
         };
+        TestElasticsearchIndexService index = new() { IndexedIds = repository.LiveIds };
         ElasticsearchSyncService service = CreateSyncService(
             repository,
             state,
             new TestSearchCacheInvalidator(),
             new CollectingLogger<ElasticsearchSyncService>(),
-            maxRetries: 0);
+            maxRetries: 0,
+            index: index);
 
         SyncResult first = await service.IncrementalSyncAsync();
         SyncResult second = await service.IncrementalSyncAsync();
 
-        Assert.Equal(3, first.DocumentsIndexed);
-        Assert.Equal(0, second.DocumentsIndexed);
+        Assert.True(first.Success, first.Error);
+        Assert.True(second.Success, second.Error);
+        Assert.Equal(1, repository.AllProductsCalls);
+        Assert.Equal(1, index.CreateCalls);
+        Assert.Equal(0, repository.LiveIdCalls);
+        Assert.Equal(0, repository.ProductsByIdsCalls);
+        Assert.Equal(1, repository.ChangedCalls);
         Assert.Equal("retail-b", state.RetailSignature);
-        Assert.Equal(0, repository.AllProductsCalls);
     }
 
     [Fact]
-    public void RetailConfigurationSignature_HashesTheValuesTheProjectionUses() {
+    public void RetailConfigurationSignature_HashesOnlyTheRetailStorageTheStockBucketsUse() {
         string sql = ProductSyncRepository.RetailConfigurationSignatureSql;
 
         Assert.Contains("HASHBYTES('SHA2_256'", sql, StringComparison.Ordinal);
         Assert.Contains("ORDER BY s.RetailPriority, s.ID, a.IsSelected DESC, ca.ID", sql, StringComparison.Ordinal);
-        Assert.Contains("CalculatedExtraCharge", sql, StringComparison.Ordinal);
+        Assert.Contains(
+            "CONCAT(rc.StorageId, '|', rc.StorageLocale, '|', rc.StorageForDefective, '|', rc.StorageForVatProducts)",
+            sql,
+            StringComparison.Ordinal);
+        Assert.DoesNotContain("Pricing", sql, StringComparison.Ordinal);
+        Assert.DoesNotContain("ExtraCharge", sql, StringComparison.Ordinal);
+        Assert.DoesNotContain("CurrencyCode", sql, StringComparison.Ordinal);
         Assert.DoesNotContain("Updated", sql, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task IncrementalSync_Documents_CarryNoRetailPriceFields() {
+        TestProductSyncRepository repository = new() {
+            LiveIds = [42],
+            GetChangedProductIds = _ => Task.FromResult(new List<long> { 42 }),
+            GetProductsByIds = ids => Task.FromResult(ids.Select(CreateProduct).ToList())
+        };
+        SuccessfulElasticsearchHandler handler = new();
+        ElasticsearchSyncService service = CreateSyncService(
+            repository,
+            SyncedState(repository),
+            new TestSearchCacheInvalidator(),
+            new CollectingLogger<ElasticsearchSyncService>(),
+            maxRetries: 0,
+            handler,
+            new TestElasticsearchIndexService { IndexedIds = [42] });
+
+        SyncResult result = await service.IncrementalSyncAsync();
+
+        Assert.True(result.Success, result.Error);
+        string bulk = Assert.Single(handler.BulkBodies);
+        Assert.DoesNotContain("retail", bulk, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("price", bulk, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -998,11 +1055,12 @@ public sealed class ElasticsearchSyncSafetyTests {
     }
 
     [Fact]
-    public void IndexActionLine_RequiresTheAliasOnlyForLiveWrites() {
-        string liveWrite = ElasticsearchSyncService.BuildIndexActionLine(7, "products", requireAlias: true);
+    public void ActionLines_UpsertThroughTheAliasAndIndexIntoTheRebuildTarget() {
+        string liveWrite = ElasticsearchSyncService.BuildUpsertActionLine(7, "products");
         string rebuildWrite = ElasticsearchSyncService.BuildIndexActionLine(7, "products_20261018030033714", requireAlias: false);
 
-        Assert.Contains("\"require_alias\":true", liveWrite);
+        Assert.Equal("{\"update\":{\"_index\":\"products\",\"_id\":7,\"require_alias\":true}}", liveWrite);
+        Assert.StartsWith("{\"index\":", rebuildWrite);
         Assert.DoesNotContain("require_alias", rebuildWrite);
     }
 
@@ -1068,7 +1126,8 @@ public sealed class ElasticsearchSyncSafetyTests {
         int maxRetries,
         SuccessfulElasticsearchHandler? handler = null,
         TestElasticsearchIndexService? index = null,
-        int retryBaseDelayMilliseconds = 1) {
+        int retryBaseDelayMilliseconds = 1,
+        SyncSettings? syncSettings = null) {
         HttpClient http = new(handler ?? new SuccessfulElasticsearchHandler()) {
             BaseAddress = new Uri("http://elasticsearch/")
         };
@@ -1080,13 +1139,14 @@ public sealed class ElasticsearchSyncSafetyTests {
                 MaxRetries = maxRetries,
                 RetryBaseDelayMilliseconds = retryBaseDelayMilliseconds
             }),
-            Options.Create(new SyncSettings {
+            Options.Create(syncSettings ?? new SyncSettings {
                 BatchSize = 1000,
                 LagWarningSeconds = 60
             }),
             repository,
             index ?? new TestElasticsearchIndexService { IndexedIds = repository.LiveIds },
             state,
+            cache,
             cache,
             logger);
     }
@@ -1105,11 +1165,9 @@ public sealed class ElasticsearchSyncSafetyTests {
         IElasticsearchIndexService indexService,
         IElasticsearchSyncService syncService,
         SearchSyncHealthProbe probe) => new(
-        indexService,
         syncService,
         Mock.Of<IElasticsearchProductSearchService>(),
         probe,
-        Mock.Of<IOutputCacheStore>(),
         new ResponseFactory());
 
     private sealed class TestProductSyncRepository : IProductSyncRepository {
@@ -1132,9 +1190,13 @@ public sealed class ElasticsearchSyncSafetyTests {
         public Queue<Exception> FingerprintErrors { get; } = new();
         public int FingerprintReads { get; private set; }
 
-        public Task<List<ProductSyncData>> GetAllProductsAsync() {
+        public List<ProductSyncData> AllProducts { get; set; } = [];
+        public TimeSpan AllProductsDelay { get; set; }
+
+        public async Task<List<ProductSyncData>> GetAllProductsAsync() {
             AllProductsCalls++;
-            return Task.FromResult(new List<ProductSyncData>());
+            await Task.Delay(AllProductsDelay);
+            return AllProducts.ToList();
         }
 
         public Task<List<long>> GetChangedProductIdsAsync(DateTime since) {
@@ -1163,18 +1225,45 @@ public sealed class ElasticsearchSyncSafetyTests {
         public Task<string> GetRetailConfigurationSignatureAsync() =>
             Task.FromResult(RetailSignature);
 
+        public string PriceFingerprint { get; set; } = "0:0#0";
+        public List<DateTime> PriceFingerprintReads { get; } = [];
+
+        public Task<string> GetPriceChangeFingerprintAsync(DateTime since) {
+            PriceFingerprintReads.Add(since);
+            return Task.FromResult(PriceFingerprint);
+        }
+
+        public DateTime? OldestActiveWriteTransactionBeginUtc { get; set; }
+        public Exception? OldestActiveWriteTransactionError { get; set; }
+        public int OldestActiveWriteTransactionReads { get; private set; }
+
+        public Task<DateTime?> GetOldestActiveWriteTransactionBeginUtcAsync(CancellationToken ct = default) {
+            OldestActiveWriteTransactionReads++;
+            return OldestActiveWriteTransactionError is null
+                ? Task.FromResult(OldestActiveWriteTransactionBeginUtc)
+                : Task.FromException<DateTime?>(OldestActiveWriteTransactionError);
+        }
+
+        public int ProductsByIdsCalls { get; private set; }
+
         public Task<List<ProductSyncData>> GetProductsByIdsAsync(
-            IReadOnlyCollection<long> ids) =>
-            GetProductsByIds(ids);
+            IReadOnlyCollection<long> ids) {
+            ProductsByIdsCalls++;
+            return GetProductsByIds(ids);
+        }
 
         public Task<List<long>> GetDeletedProductIdsAsync(DateTime since) {
             DeletedCalls++;
             return GetDeletedProductIds(since);
         }
 
+        public List<int> OriginalNumberLookups { get; } = [];
+
         public Task<Dictionary<long, List<string>>> GetOriginalNumbersForProductsAsync(
-            IEnumerable<long> productIds) =>
-            Task.FromResult(new Dictionary<long, List<string>>());
+            IEnumerable<long> productIds) {
+            OriginalNumberLookups.Add(productIds.Count());
+            return Task.FromResult(new Dictionary<long, List<string>>());
+        }
     }
 
     private sealed class TestSearchSyncStateStore : ISearchSyncStateStore {
@@ -1199,6 +1288,16 @@ public sealed class ElasticsearchSyncSafetyTests {
             }
         }
 
+        public DateTime? ChangeFloor {
+            get => Markers.TryGetValue(SearchSyncMarkers.ChangeFloor, out string? value)
+                ? DateTime.Parse(value, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.RoundtripKind)
+                : null;
+            set {
+                if (value is null) Markers.Remove(SearchSyncMarkers.ChangeFloor);
+                else Markers[SearchSyncMarkers.ChangeFloor] = value.Value.ToString("O", System.Globalization.CultureInfo.InvariantCulture);
+            }
+        }
+
         public Task<string?> GetMarkerAsync(string name, CancellationToken ct = default) =>
             Task.FromResult(Markers.GetValueOrDefault(name));
 
@@ -1209,6 +1308,14 @@ public sealed class ElasticsearchSyncSafetyTests {
             ct.ThrowIfCancellationRequested();
             Markers[name] = value;
             return Task.CompletedTask;
+        }
+
+        public int LegacyCleanups { get; private set; }
+        public Exception? LegacyCleanupError { get; set; }
+
+        public Task DeleteLegacyDocumentsAsync(CancellationToken ct = default) {
+            LegacyCleanups++;
+            return LegacyCleanupError is null ? Task.CompletedTask : Task.FromException(LegacyCleanupError);
         }
 
         public Task<DateTime> GetWatermarkAsync(CancellationToken ct = default) {
@@ -1226,9 +1333,23 @@ public sealed class ElasticsearchSyncSafetyTests {
         }
     }
 
-    private sealed class TestSearchCacheInvalidator : ISearchCacheInvalidator {
+    private sealed class TestSearchCacheInvalidator : ISearchCacheInvalidator, ISearchPriceCacheInvalidator {
         public int Calls { get; private set; }
         public int FailuresRemaining { get; set; }
+        public int PriceCalls { get; private set; }
+        public int PriceFailuresRemaining { get; set; }
+
+        public ValueTask InvalidatePricesAsync(CancellationToken cancellationToken) {
+            cancellationToken.ThrowIfCancellationRequested();
+            PriceCalls++;
+            if (PriceFailuresRemaining > 0) {
+                PriceFailuresRemaining--;
+                return ValueTask.FromException(
+                    new InvalidOperationException("price cache invalidation failed"));
+            }
+
+            return ValueTask.CompletedTask;
+        }
 
         public ValueTask InvalidateProductsAsync(
             CancellationToken cancellationToken) {
@@ -1270,12 +1391,6 @@ public sealed class ElasticsearchSyncSafetyTests {
             return Task.FromResult(IndexedIds.ToList());
         }
 
-        public Task<bool> CreateIndexAsync(CancellationToken ct = default) =>
-            Task.FromResult(true);
-
-        public Task<bool> DeleteIndexAsync(CancellationToken ct = default) =>
-            Task.FromResult(true);
-
         public Task<bool> IndexExistsAsync(CancellationToken ct = default) =>
             Task.FromResult(IndexExists);
 
@@ -1284,21 +1399,37 @@ public sealed class ElasticsearchSyncSafetyTests {
             return Task.FromResult(Healthy);
         }
 
+        public List<string> Events { get; } = [];
+        public bool ForceMergeSucceeds { get; set; } = true;
+        public Exception? ForceMergeError { get; set; }
+
         public Task<string?> CreateVersionedIndexAsync(
             CancellationToken ct = default) {
             CreateCalls++;
+            if (CreateSucceeds) Events.Add("create:products_test");
             return Task.FromResult<string?>(CreateSucceeds ? "products_test" : null);
+        }
+
+        public Task<bool> ForceMergeAsync(string index, CancellationToken ct = default) {
+            Events.Add($"forcemerge:{index}");
+            return ForceMergeError is null
+                ? Task.FromResult(ForceMergeSucceeds)
+                : Task.FromException<bool>(ForceMergeError);
         }
 
         public Task<bool> SwapAliasAsync(
             string targetIndex,
-            CancellationToken ct = default) =>
-            Task.FromResult(SwapSucceeds);
+            CancellationToken ct = default) {
+            Events.Add($"swap:{targetIndex}");
+            return Task.FromResult(SwapSucceeds);
+        }
 
         public Task<int> CleanupOldVersionedIndicesAsync(
             int keep,
-            CancellationToken ct = default) =>
-            Task.FromResult(0);
+            CancellationToken ct = default) {
+            Events.Add($"cleanup:{keep}");
+            return Task.FromResult(0);
+        }
     }
 
     private sealed class SuccessfulElasticsearchHandler : HttpMessageHandler {
@@ -1306,6 +1437,13 @@ public sealed class ElasticsearchSyncSafetyTests {
         public int BulkCalls { get; private set; }
         public List<string> BulkBodies { get; } = [];
         public List<string> Requests { get; } = [];
+        public Dictionary<long, string> Documents { get; } = new();
+        public Dictionary<long, string> ItemErrors { get; } = new();
+        public HashSet<long> TransientItemErrors { get; } = [];
+
+        public void Seed(params long[] ids) {
+            foreach (long id in ids) Documents[id] = "{}";
+        }
 
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
@@ -1315,25 +1453,69 @@ public sealed class ElasticsearchSyncSafetyTests {
             bool isBulk = request.RequestUri?.AbsolutePath.EndsWith(
                 "/_bulk",
                 StringComparison.Ordinal) == true;
+            string responseBody = "{}";
             if (isBulk) {
                 BulkCalls++;
-                BulkBodies.Add(request.Content!.ReadAsStringAsync(cancellationToken).GetAwaiter().GetResult());
+                string body = request.Content!.ReadAsStringAsync(cancellationToken).GetAwaiter().GetResult();
+                BulkBodies.Add(body);
                 if (TimeoutResponsesRemaining > 0) {
                     TimeoutResponsesRemaining--;
                     throw new TaskCanceledException(
                         "Elasticsearch request timed out",
                         new TimeoutException());
                 }
-            }
 
-            string responseBody = isBulk
-                    ? "{\"errors\":false}"
-                    : "{}";
+                responseBody = ApplyBulk(body);
+            }
 
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) {
                 Content = new StringContent(responseBody)
             });
         }
+
+        private string ApplyBulk(string body) {
+            string[] lines = body.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+            List<string> items = [];
+            bool errors = false;
+            for (int i = 0; i < lines.Length; i++) {
+                using JsonDocument action = JsonDocument.Parse(lines[i]);
+                JsonProperty operation = action.RootElement.EnumerateObject().First();
+                long id = operation.Value.GetProperty("_id").GetInt64();
+                if (operation.Name == "delete") {
+                    bool existed = Documents.Remove(id);
+                    items.Add(Item("delete", id, existed ? 200 : 404, existed ? "deleted" : "not_found"));
+                    continue;
+                }
+
+                string source = lines[++i];
+                if (TransientItemErrors.Remove(id)) {
+                    errors = true;
+                    items.Add($"{{\"{operation.Name}\":{{\"_id\":\"{id}\",\"status\":429,\"error\":{{\"type\":\"es_rejected_execution_exception\",\"reason\":\"busy\"}}}}}}");
+                    continue;
+                }
+
+                if (ItemErrors.TryGetValue(id, out string? error)) {
+                    errors = true;
+                    items.Add($"{{\"{operation.Name}\":{{\"_id\":\"{id}\",\"status\":400,\"error\":{{\"type\":\"{error}\",\"reason\":\"rejected\"}}}}}}");
+                    continue;
+                }
+
+                if (operation.Name == "update") {
+                    using JsonDocument update = JsonDocument.Parse(source);
+                    source = update.RootElement.GetProperty("doc").GetRawText();
+                }
+
+                bool exists = Documents.TryGetValue(id, out string? current);
+                bool unchanged = operation.Name == "update" && exists && current == source;
+                Documents[id] = source;
+                items.Add(Item(operation.Name, id, exists ? 200 : 201, unchanged ? "noop" : exists ? "updated" : "created"));
+            }
+
+            return $"{{\"errors\":{(errors ? "true" : "false")},\"items\":[{string.Join(',', items)}]}}";
+        }
+
+        private static string Item(string operation, long id, int status, string result) =>
+            $"{{\"{operation}\":{{\"_id\":\"{id}\",\"status\":{status},\"result\":\"{result}\"}}}}";
     }
 
     private sealed class WatermarkHandler(DateTime previous, int failedReads, Exception? failure) : HttpMessageHandler {
@@ -1358,6 +1540,14 @@ public sealed class ElasticsearchSyncSafetyTests {
                 Writes++;
                 return new HttpResponseMessage(HttpStatusCode.OK);
             }
+            if (request.Method == HttpMethod.Delete) {
+                Assert.Contains(request.RequestUri.AbsolutePath, new[] {
+                    "/products_sync_state/_doc/generation-control",
+                    "/products_sync_state/_doc/_probe"
+                });
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            }
+
             Assert.StartsWith("/products_sync_state/_doc/marker-", request.RequestUri.AbsolutePath);
             return new HttpResponseMessage(request.Method == HttpMethod.Get ? HttpStatusCode.NotFound : HttpStatusCode.OK);
         }
@@ -1377,6 +1567,7 @@ public sealed class ElasticsearchSyncSafetyTests {
 
     private sealed class CollectingLogger<T> : ILogger<T> {
         public List<(LogLevel Level, Exception? Exception)> Entries { get; } = [];
+        public List<(LogLevel Level, string Message)> Messages { get; } = [];
 
         public IDisposable? BeginScope<TState>(TState state)
             where TState : notnull => NullScope.Instance;
@@ -1390,6 +1581,7 @@ public sealed class ElasticsearchSyncSafetyTests {
             Exception? exception,
             Func<TState, Exception?, string> formatter) {
             Entries.Add((logLevel, exception));
+            Messages.Add((logLevel, formatter(state, exception)));
         }
 
         public int Count(LogLevel level) =>

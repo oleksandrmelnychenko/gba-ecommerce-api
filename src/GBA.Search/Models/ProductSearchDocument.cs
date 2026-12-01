@@ -15,22 +15,12 @@ public sealed class ProductSearchDocument {
     public string SearchNameUA { get; set; } = string.Empty;
     public string SearchDescription { get; set; } = string.Empty;
     public string SearchDescriptionUA { get; set; } = string.Empty;
-    public string SearchSize { get; set; } = string.Empty;
     public string MainOriginalNumber { get; set; } = string.Empty;
     public string MainOriginalNumberClean { get; set; } = string.Empty;
     public List<string> OriginalNumbers { get; set; } = [];
     public List<string> OriginalNumbersClean { get; set; } = [];
     public string Size { get; set; } = string.Empty;
     public string SizeClean { get; set; } = string.Empty;
-    public string Synonyms { get; set; } = string.Empty;
-    public string NameStem { get; set; } = string.Empty;
-    public string NameUAStem { get; set; } = string.Empty;
-    public string DescriptionStem { get; set; } = string.Empty;
-    public string DescriptionUAStem { get; set; } = string.Empty;
-    public string FullText { get; set; } = string.Empty;
-    public string FullTextStem { get; set; } = string.Empty;
-    public string SynonymsStem { get; set; } = string.Empty;
-    public List<string> Keywords { get; set; } = [];
 
     // Product details
     public string PackingStandard { get; set; } = string.Empty;
@@ -63,11 +53,6 @@ public sealed class ProductSearchDocument {
     public string SlugNetUid { get; set; } = string.Empty;
     public string SlugUrl { get; set; } = string.Empty;
     public string SlugLocale { get; set; } = string.Empty;
-
-    // Retail pricing (for anonymous users)
-    public decimal RetailPrice { get; set; }
-    public decimal RetailPriceVat { get; set; }
-    public string RetailCurrencyCode { get; set; } = "EUR";
 
     public long UpdatedAt { get; set; }
 }

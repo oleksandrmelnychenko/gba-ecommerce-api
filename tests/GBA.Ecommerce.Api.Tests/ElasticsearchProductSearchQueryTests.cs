@@ -9,7 +9,7 @@ using Microsoft.Extensions.Options;
 
 namespace GBA.Ecommerce.Api.Tests;
 
-public sealed class ElasticsearchProductSearchQueryTests {
+public sealed partial class ElasticsearchProductSearchQueryTests {
     [Theory]
     [InlineData("амортиза", false)]
     [InlineData("SEM18487", false)]
@@ -84,22 +84,6 @@ public sealed class ElasticsearchProductSearchQueryTests {
         Assert.Contains(
             ExactMatchQueries(request.RootElement, "mainOriginalNumberClean"),
             value => value == compactCode);
-    }
-
-    [Fact]
-    public async Task Short_terms_do_not_make_a_longer_query_unmatchable() {
-        CaptureSearchHandler handler = new();
-        ElasticsearchProductSearchService service = CreateService(handler);
-
-        await service.SearchWithDocsAsync("болт M8");
-
-        using JsonDocument request = JsonDocument.Parse(handler.RequestJson!);
-        string[] ngramQueries = EnumerateNgramMatchOptions(request.RootElement)
-            .Select(options => options.GetProperty("query").GetString()!)
-            .ToArray();
-        Assert.Contains("болт", ngramQueries);
-        Assert.DoesNotContain("m8", ngramQueries);
-        Assert.DoesNotContain("\"prefix\"", handler.RequestJson!, StringComparison.Ordinal);
     }
 
     [Fact]

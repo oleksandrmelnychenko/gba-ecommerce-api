@@ -1,6 +1,9 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Data.Common;
 using System.Diagnostics;
+using System.Globalization;
 using System.Linq;
 using System.Net.Http;
 using System.Text;
@@ -32,6 +35,7 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
     private readonly IElasticsearchIndexService _indexService;
     private readonly ISearchSyncStateStore _state;
     private readonly ISearchCacheInvalidator _cacheInvalidator;
+    private readonly ISearchPriceCacheInvalidator _priceCacheInvalidator;
     private readonly ILogger<ElasticsearchSyncService> _log;
     private readonly ElasticsearchTimeoutRetry _timeoutRetry;
 
@@ -43,10 +47,28 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
     private static readonly SemaphoreSlim _gate = new(1, 1);
     private static readonly TimeSpan ForcedRebuildRetryDelay = TimeSpan.FromMinutes(30);
     private static long _forcedRebuildRetryAfterTicks;
+    private static readonly LogThrottle MissingRetailConfigurationAlert = new(TimeSpan.FromMinutes(30));
+    private static readonly TimeSpan MaxChangeFloorHoldBack = TimeSpan.FromHours(6);
+    private static readonly TimeSpan LongTransactionAge = TimeSpan.FromMinutes(15);
+    private static readonly LogThrottle LongTransactionWarning = new(LongTransactionAge);
+    private static readonly LogThrottle TransactionProbeWarning = new(TimeSpan.FromHours(24));
+    private static PriceWindow? _flushedPriceWindow;
+    private static int _catalogInvalidationPending;
+    private static readonly ConcurrentDictionary<long, byte> SkippedDocumentIds = new();
+    private static readonly ConcurrentDictionary<long, byte> SkippedMissingDocumentIds = new();
+
+    private sealed record PriceWindow(DateTime Since, string Fingerprint);
 
     private static readonly JsonSerializerOptions JsonOptions = new() {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase
     };
+
+    internal static DateTime ComputeChangeFloor(DateTime runStartUtc, DateTime? oldestActiveWriteTransactionBeginUtc) {
+        if (oldestActiveWriteTransactionBeginUtc is not { } oldest || oldest >= runStartUtc) return runStartUtc;
+
+        DateTime earliest = runStartUtc - MaxChangeFloorHoldBack;
+        return oldest < earliest ? earliest : oldest;
+    }
 
     internal static IEnumerable<T[]> PartitionBulkItems<T>(
         IReadOnlyCollection<T> items,
@@ -76,6 +98,21 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
         string actionName,
         int expectedCount,
         bool allowNotFound = false) {
+        BulkOutcome outcome = ReadBulkResponse(responseBody, actionName, expectedCount, allowNotFound);
+        if (outcome.Failures.Count > 0) {
+            throw new InvalidOperationException(
+                $"Elasticsearch bulk {actionName} failed for {outcome.Failures.Count}/{expectedCount} items. "
+                + $"First error: {outcome.Failures[0].Error}");
+        }
+
+        return outcome.Changed;
+    }
+
+    internal static BulkOutcome ReadBulkResponse(
+        string responseBody,
+        string actionName,
+        int expectedCount,
+        bool allowNotFound = false) {
         using JsonDocument jsonDoc = JsonDocument.Parse(responseBody);
         JsonElement root = jsonDoc.RootElement;
 
@@ -85,44 +122,52 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
                 $"Elasticsearch bulk {actionName} returned an invalid response without an errors flag.");
         }
 
-        if (!errorsElement.GetBoolean()) return expectedCount;
-
         if (!root.TryGetProperty("items", out JsonElement items)
             || items.ValueKind != JsonValueKind.Array) {
+            if (!errorsElement.GetBoolean()) return new BulkOutcome(expectedCount, []);
+
             throw new InvalidOperationException(
                 $"Elasticsearch bulk {actionName} reported errors without item details.");
         }
 
-        int errorCount = 0;
-        string? firstError = null;
+        int changed = 0;
+        int position = -1;
+        List<BulkItemFailure> failures = [];
         foreach (JsonElement item in items.EnumerateArray()) {
+            position++;
             if (!item.TryGetProperty(actionName, out JsonElement result)) {
-                errorCount++;
-                firstError ??= "missing action result";
+                failures.Add(new BulkItemFailure(position, "missing action result"));
                 continue;
             }
 
             int status = result.TryGetProperty("status", out JsonElement statusElement)
                 ? statusElement.GetInt32()
                 : 0;
-            if (status is >= 200 and < 300 || allowNotFound && status == 404) continue;
-
-            errorCount++;
-            if (firstError == null) {
-                firstError = result.TryGetProperty("error", out JsonElement error)
-                    ? error.ToString()
-                    : $"HTTP {status}";
+            if (status is >= 200 and < 300) {
+                if (!IsNoop(result)) changed++;
+                continue;
             }
+
+            if (allowNotFound && status == 404) continue;
+
+            failures.Add(new BulkItemFailure(
+                position,
+                result.TryGetProperty("error", out JsonElement error)
+                    ? error.ToString()
+                    : $"HTTP {status}"));
         }
 
-        if (errorCount > 0) {
-            throw new InvalidOperationException(
-                $"Elasticsearch bulk {actionName} failed for {errorCount}/{expectedCount} items. "
-                + $"First error: {firstError}");
-        }
-
-        return expectedCount;
+        return new BulkOutcome(changed, failures);
     }
+
+    internal sealed record BulkItemFailure(int Position, string Error);
+
+    internal sealed record BulkOutcome(int Changed, IReadOnlyList<BulkItemFailure> Failures);
+
+    private static bool IsNoop(JsonElement result) =>
+        result.TryGetProperty("result", out JsonElement outcome)
+        && outcome.ValueKind == JsonValueKind.String
+        && outcome.ValueEquals("noop");
 
     public ElasticsearchSyncService(
         HttpClient httpClient,
@@ -132,6 +177,7 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
         IElasticsearchIndexService indexService,
         ISearchSyncStateStore state,
         ISearchCacheInvalidator cacheInvalidator,
+        ISearchPriceCacheInvalidator priceCacheInvalidator,
         ILogger<ElasticsearchSyncService> logger) {
         _http = httpClient;
         _settings = settings.Value;
@@ -140,6 +186,7 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
         _indexService = indexService;
         _state = state;
         _cacheInvalidator = cacheInvalidator;
+        _priceCacheInvalidator = priceCacheInvalidator;
         _log = logger;
         _timeoutRetry = new ElasticsearchTimeoutRetry(settings.Value, logger);
     }
@@ -161,7 +208,7 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
             _log.LogInformation("Starting Elasticsearch full rebuild (alias-swap)");
 
             string sourceFingerprint = await ReadSourceFingerprintAsync(ct);
-            string retailSignature = await _repository.GetRetailConfigurationSignatureAsync();
+            string retailSignature = await ReadRetailConfigurationSignatureAsync();
 
             // Build into a brand-new index; the live alias keeps serving the current one
             // until we atomically swap at the end -> zero search downtime during rebuild.
@@ -172,31 +219,16 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
 
             int totalIndexed = 0;
             bool swapped = false;
+            DateTime changeFloor;
+            SkippedDocumentIds.Clear();
             try {
-                // Fetch all products
+                changeFloor = await ReadNextChangeFloorAsync(runStart, ct);
                 List<ProductSyncData> products = await _repository.GetAllProductsAsync();
                 _log.LogInformation("Fetched {Count} products from SQL", products.Count);
 
-                List<long> productIds = products.Select(p => p.Id).ToList();
-                Dictionary<long, List<string>> originalNumbers = await _repository.GetOriginalNumbersForProductsAsync(productIds);
-                _log.LogInformation("Fetched original numbers for {Count} products", originalNumbers.Count);
-
-                // Index in batches into the new index
-                List<ProductDocument> batch = new List<ProductDocument>(_syncSettings.BatchSize);
-
-                foreach (ProductSyncData product in products) {
-                    ProductDocument doc = CreateDocument(product, originalNumbers.GetValueOrDefault(product.Id));
-                    batch.Add(doc);
-
-                    if (batch.Count >= _syncSettings.BatchSize) {
-                        totalIndexed += await BulkIndexAsync(batch, ct, newIndex);
-                        batch.Clear();
-                        _log.LogDebug("Indexed batch, total: {Total}", totalIndexed);
-                    }
-                }
-
-                if (batch.Count > 0) {
-                    totalIndexed += await BulkIndexAsync(batch, ct, newIndex);
+                foreach (ProductSyncData[] batch in PartitionBulkItems(products, _syncSettings.BatchSize)) {
+                    totalIndexed += await BulkIndexAsync(await CreateDocumentsAsync(batch), ct, newIndex);
+                    _log.LogDebug("Indexed batch, total: {Total}", totalIndexed);
                 }
 
                 // Re-enable normal near-real-time refreshes before exposing the new index.
@@ -213,6 +245,8 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
                     "refresh interval restore",
                     refreshSettingsBody);
 
+                await ForceMergeBeforeSwapAsync(newIndex, ct);
+
                 // Make the new index searchable, then atomically swap the alias and prune old indices.
                 HttpResponseMessage refreshResponse = await _http.PostAsync($"{newIndex}/_refresh", null, ct);
                 string refreshBody = await refreshResponse.Content.ReadAsStringAsync(ct);
@@ -223,6 +257,10 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
                 }
 
                 swapped = true;
+                SkippedMissingDocumentIds.Clear();
+                foreach (long skippedId in SkippedDocumentIds.Keys) {
+                    SkippedMissingDocumentIds.TryAdd(skippedId, 0);
+                }
             } finally {
                 if (!swapped) {
                     await DeleteAbandonedIndexAsync(newIndex);
@@ -235,10 +273,15 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
 
             sw.Stop();
 
-            await _cacheInvalidator.InvalidateProductsAsync(ct);
+            await InvalidateCatalogWhenDocumentsChangedAsync(true, ct);
             await _state.SetMarkerAsync(SearchSyncMarkers.SourceDatabase, sourceFingerprint, ct);
             await _state.SetMarkerAsync(SearchSyncMarkers.RetailConfiguration, retailSignature, ct);
-            await _state.SetWatermarkAsync(runStart, ct);
+            await WriteChangeFloorAsync(changeFloor, ct);
+            await _state.SetMarkerAsync(
+                SearchSyncMarkers.LastFullRebuild,
+                runStart.ToString("O", CultureInfo.InvariantCulture),
+                ct);
+            await _state.SetWatermarkAsync(DateTime.UtcNow, ct);
 
             _log.LogInformation(
                 "Elasticsearch full rebuild completed: {Total} documents indexed in {ElapsedMs}ms",
@@ -253,6 +296,14 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
         } finally {
             SearchSyncActivity.MarkFinished();
             _gate.Release();
+        }
+    }
+
+    private async Task ForceMergeBeforeSwapAsync(string index, CancellationToken ct) {
+        try {
+            await _indexService.ForceMergeAsync(index, ct);
+        } catch (Exception exception) when (!ct.IsCancellationRequested) {
+            _log.LogWarning(exception, "Force merge of {Index} failed; swapping the alias without it", index);
         }
     }
 
@@ -286,8 +337,102 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
         }
     }
 
-    internal static void ResetForcedRebuildBackoff() =>
+    internal static void ResetProcessState() {
         Interlocked.Exchange(ref _forcedRebuildRetryAfterTicks, 0);
+        MissingRetailConfigurationAlert.Reset();
+        LongTransactionWarning.Reset();
+        TransactionProbeWarning.Reset();
+        Volatile.Write(ref _flushedPriceWindow, null);
+        Interlocked.Exchange(ref _catalogInvalidationPending, 0);
+        SkippedDocumentIds.Clear();
+        SkippedMissingDocumentIds.Clear();
+    }
+
+    private async Task InvalidatePricesWhenTheirInputsChangedAsync(DateTime since, CancellationToken ct) {
+        PriceWindow window = new(since, await _repository.GetPriceChangeFingerprintAsync(since));
+        PriceWindow? flushed = Volatile.Read(ref _flushedPriceWindow);
+        bool changed = flushed is null
+                       || !string.Equals(
+                           flushed.Since == since
+                               ? window.Fingerprint
+                               : await _repository.GetPriceChangeFingerprintAsync(flushed.Since),
+                           flushed.Fingerprint,
+                           StringComparison.Ordinal);
+        if (changed) {
+            await _priceCacheInvalidator.InvalidatePricesAsync(ct);
+        }
+
+        Volatile.Write(ref _flushedPriceWindow, window);
+    }
+
+    private async Task InvalidateCatalogWhenDocumentsChangedAsync(bool documentsChanged, CancellationToken ct) {
+        if (documentsChanged) {
+            Interlocked.Exchange(ref _catalogInvalidationPending, 1);
+        }
+
+        if (Volatile.Read(ref _catalogInvalidationPending) == 0) return;
+
+        await _cacheInvalidator.InvalidateProductsAsync(ct);
+        Interlocked.Exchange(ref _catalogInvalidationPending, 0);
+    }
+
+    private async Task<DateTime> ReadNextChangeFloorAsync(DateTime runStart, CancellationToken ct) {
+        DateTime? oldest;
+        try {
+            oldest = await _repository.GetOldestActiveWriteTransactionBeginUtcAsync(ct);
+        } catch (DbException exception) when (!ct.IsCancellationRequested) {
+            if (TransactionProbeWarning.ShouldLog(DateTime.UtcNow)) {
+                _log.LogWarning(
+                    exception,
+                    "Open-transaction probe failed (the SQL login needs VIEW SERVER STATE); changes committed more than {OverlapSeconds}s after they were stamped can be missed until the nightly rebuild",
+                    WatermarkOverlapSeconds);
+            }
+
+            return runStart;
+        }
+
+        if (oldest is { } begin
+            && runStart - begin > LongTransactionAge
+            && LongTransactionWarning.ShouldLog(DateTime.UtcNow)) {
+            _log.LogWarning(
+                "A write transaction has been open for {AgeMinutes:0} min (since {Begin:o}); incremental sync re-scans changes from that moment, at most {MaxHours:0} h back, until it ends",
+                (runStart - begin).TotalMinutes,
+                begin,
+                MaxChangeFloorHoldBack.TotalHours);
+        }
+
+        return ComputeChangeFloor(runStart, oldest);
+    }
+
+    private async Task<DateTime> ReadChangeFloorAsync(DateTime watermark, CancellationToken ct) {
+        string? stored = await _state.GetMarkerAsync(SearchSyncMarkers.ChangeFloor, ct);
+        return DateTime.TryParse(stored, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTime floor)
+               && floor < watermark
+            ? floor
+            : watermark;
+    }
+
+    private Task WriteChangeFloorAsync(DateTime changeFloor, CancellationToken ct) =>
+        _state.SetMarkerAsync(
+            SearchSyncMarkers.ChangeFloor,
+            changeFloor.ToString("O", CultureInfo.InvariantCulture),
+            ct);
+
+    private async Task<string> ReadRetailConfigurationSignatureAsync() {
+        string signature = await _repository.GetRetailConfigurationSignatureAsync();
+        if (!string.Equals(signature, ProductSyncRepository.MissingRetailConfigurationSignature, StringComparison.Ordinal)) {
+            MissingRetailConfigurationAlert.Reset();
+            return signature;
+        }
+
+        if (MissingRetailConfigurationAlert.ShouldLog(DateTime.UtcNow)) {
+            _log.LogError(
+                "Retail configuration is missing: no ecommerce storage resolves to an active agreement of a retail client. "
+                + "Search availability falls back to total sellable stock and regional quantities are indexed as 0 until it is restored");
+        }
+
+        return signature;
+    }
 
     private Task<string> ReadSourceFingerprintAsync(CancellationToken ct) =>
         _timeoutRetry.ExecuteAsync(
@@ -341,25 +486,26 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
             await _state.SetMarkerAsync(SearchSyncMarkers.SourceDatabase, sourceFingerprint, ct);
         }
 
+        string retailSignature = await ReadRetailConfigurationSignatureAsync();
+        string? indexedRetailSignature = await _state.GetMarkerAsync(SearchSyncMarkers.RetailConfiguration, ct);
+        if (indexedRetailSignature is not null
+            && !string.Equals(indexedRetailSignature, retailSignature, StringComparison.Ordinal)
+            && await TryForcedFullRebuildAsync(
+                "Retail storage configuration changed; every document depends on it",
+                ct) is { } retailRebuild) {
+            return retailRebuild;
+        }
+
         await _gate.WaitAsync(ct);
         SearchSyncActivity.MarkStarted(DateTime.UtcNow);
         Stopwatch sw = Stopwatch.StartNew();
         try {
-            DateTime since = watermark.AddSeconds(-WatermarkOverlapSeconds);
+            DateTime changeFloor = await ReadNextChangeFloorAsync(runStart, ct);
+            DateTime since = (await ReadChangeFloorAsync(watermark, ct)).AddSeconds(-WatermarkOverlapSeconds);
 
-            // Lightweight change detection (ids only), then reuse the fast by-ids reindex
-            // path — avoids the heavy "all fields for all changed products" projection.
-            string retailSignature = await _repository.GetRetailConfigurationSignatureAsync();
-            string? indexedRetailSignature = await _state.GetMarkerAsync(SearchSyncMarkers.RetailConfiguration, ct);
-            bool retailConfigurationChanged = indexedRetailSignature is not null
-                                              && !string.Equals(indexedRetailSignature, retailSignature, StringComparison.Ordinal);
-            if (retailConfigurationChanged) {
-                _log.LogInformation("Retail pricing/storage configuration changed - reindexing every product");
-            }
+            await InvalidatePricesWhenTheirInputsChangedAsync(since, ct);
 
-            List<long> changedIds = retailConfigurationChanged
-                ? await _repository.GetLiveProductIdsAsync()
-                : await _repository.GetChangedProductIdsAsync(since);
+            List<long> changedIds = await _repository.GetChangedProductIdsAsync(since);
             List<long> deletedIds = await _repository.GetDeletedProductIdsAsync(since);
 
             HashSet<long> ids = new(changedIds);
@@ -371,13 +517,12 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
             deleted += reconciledDeleted;
 
             sw.Stop();
-            if (indexed > 0 || deleted > 0) {
-                await _cacheInvalidator.InvalidateProductsAsync(ct);
-            }
-            if (!string.Equals(indexedRetailSignature, retailSignature, StringComparison.Ordinal)) {
+            await InvalidateCatalogWhenDocumentsChangedAsync(indexed > 0 || deleted > 0, ct);
+            if (indexedRetailSignature is null) {
                 await _state.SetMarkerAsync(SearchSyncMarkers.RetailConfiguration, retailSignature, ct);
             }
-            await _state.SetWatermarkAsync(runStart, ct);
+            await WriteChangeFloorAsync(changeFloor, ct);
+            await _state.SetWatermarkAsync(DateTime.UtcNow, ct);
 
             if (indexed > 0 || deleted > 0) {
                 _log.LogInformation(
@@ -401,6 +546,7 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
         long indexedCount = await _indexService.CountDocumentsAsync(ct);
         long liveCount = await _repository.GetLiveProductCountAsync();
         if (indexedCount == liveCount) return (0, 0);
+        if (liveCount - indexedCount == SkippedMissingDocumentIds.Count) return (0, 0);
 
         List<long> indexedIds = await _indexService.GetIndexedProductIdsAsync(ct);
         List<long> liveIds = await _repository.GetLiveProductIdsAsync();
@@ -419,6 +565,11 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
         }
 
         (int indexed, int vanished) = await IndexByIdsAsync(missingIds, ct);
+        SkippedMissingDocumentIds.Clear();
+        foreach (long missingId in missingIds) {
+            if (SkippedDocumentIds.ContainsKey(missingId)) SkippedMissingDocumentIds.TryAdd(missingId, 0);
+        }
+
         if (deleted > 0 && missingIds.Count == 0) {
             await RefreshAliasAsync(ct);
         }
@@ -490,29 +641,29 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
     private async Task<(int indexed, int deleted)> IndexByIdsAsync(IReadOnlyCollection<long> productIds, CancellationToken ct) {
         if (productIds.Count == 0) return (0, 0);
 
-        List<ProductSyncData> products = await _repository.GetProductsByIdsAsync(productIds);
-        List<long> foundIds = products.Select(p => p.Id).ToList();
-        Dictionary<long, List<string>> originalNumbers = await _repository.GetOriginalNumbersForProductsAsync(foundIds);
-
-        List<ProductDocument> documents = products
-            .Select(p => CreateDocument(p, originalNumbers.GetValueOrDefault(p.Id)))
-            .ToList();
-
         int indexed = 0;
-        foreach (ProductDocument[] batch in PartitionBulkItems(documents, _syncSettings.BatchSize)) {
-            indexed += await BulkIndexAsync(batch, ct);
-        }
-
-        // Ids no longer present as live products are removed from the index.
-        HashSet<long> found = foundIds.ToHashSet();
-        List<long> missing = productIds.Where(id => !found.Contains(id)).ToList();
         int deleted = 0;
-        foreach (long[] batch in PartitionBulkItems(missing, _syncSettings.BatchSize)) {
-            deleted += await BulkDeleteAsync(batch, ct);
+        foreach (long[] chunk in PartitionBulkItems(productIds.Distinct().ToArray(), _syncSettings.BatchSize)) {
+            List<ProductSyncData> products = await _repository.GetProductsByIdsAsync(chunk);
+            indexed += await BulkIndexAsync(await CreateDocumentsAsync(products), ct);
+
+            HashSet<long> found = products.Select(p => p.Id).ToHashSet();
+            long[] missing = chunk.Where(id => !found.Contains(id)).ToArray();
+            deleted += await BulkDeleteAsync(missing, ct);
         }
 
         await RefreshAliasAsync(ct);
         return (indexed, deleted);
+    }
+
+    private async Task<List<ProductDocument>> CreateDocumentsAsync(IReadOnlyCollection<ProductSyncData> products) {
+        if (products.Count == 0) return [];
+
+        Dictionary<long, List<string>> originalNumbers =
+            await _repository.GetOriginalNumbersForProductsAsync(products.Select(p => p.Id).ToList());
+        return products
+            .Select(p => CreateDocument(p, originalNumbers.GetValueOrDefault(p.Id)))
+            .ToList();
     }
 
     private async Task<int> BulkIndexAsync(
@@ -521,17 +672,68 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
         string? targetIndex = null) {
         if (documents.Count == 0) return 0;
 
-        StringBuilder sb = new StringBuilder();
-        foreach (ProductDocument doc in documents) {
-            sb.AppendLine(BuildIndexActionLine(doc.Id, targetIndex ?? _settings.IndexName, targetIndex == null));
-            sb.AppendLine(JsonSerializer.Serialize(doc, JsonOptions));
+        BulkOutcome outcome = await SendBulkAsync(documents, targetIndex, ct);
+        if (outcome.Failures.Count == 0) {
+            ForgetSkipped(documents);
+            return outcome.Changed;
         }
 
+        int changed = outcome.Changed;
+        HashSet<int> failed = outcome.Failures.Select(failure => failure.Position).ToHashSet();
+        ForgetSkipped(documents.Where((_, position) => !failed.Contains(position)).ToArray());
+        ProductDocument[] ordered = documents as ProductDocument[] ?? documents.ToArray();
+        foreach (BulkItemFailure failure in outcome.Failures) {
+            ProductDocument document = ordered[failure.Position];
+            BulkOutcome retry = await SendBulkAsync([document], targetIndex, ct);
+            if (retry.Failures.Count == 0) {
+                changed += retry.Changed;
+                SkippedDocumentIds.TryRemove(document.Id, out _);
+                SkippedMissingDocumentIds.TryRemove(document.Id, out _);
+                continue;
+            }
+
+            if (SkippedDocumentIds.TryAdd(document.Id, 0)) {
+                _log.LogError(
+                    "Search document for product {ProductId} was rejected by Elasticsearch and skipped: {Error}",
+                    document.Id,
+                    retry.Failures[0].Error);
+            }
+        }
+
+        return changed;
+    }
+
+    private static void ForgetSkipped(IReadOnlyCollection<ProductDocument> written) {
+        if (SkippedDocumentIds.IsEmpty) return;
+
+        foreach (ProductDocument document in written) {
+            SkippedDocumentIds.TryRemove(document.Id, out _);
+            SkippedMissingDocumentIds.TryRemove(document.Id, out _);
+        }
+    }
+
+    private async Task<BulkOutcome> SendBulkAsync(
+        IReadOnlyCollection<ProductDocument> documents,
+        string? targetIndex,
+        CancellationToken ct) {
+        StringBuilder sb = new StringBuilder();
+        foreach (ProductDocument doc in documents) {
+            string source = JsonSerializer.Serialize(doc, JsonOptions);
+            if (targetIndex == null) {
+                sb.AppendLine(BuildUpsertActionLine(doc.Id, _settings.IndexName));
+                sb.Append("{\"doc\":").Append(source).AppendLine(",\"doc_as_upsert\":true}");
+            } else {
+                sb.AppendLine(BuildIndexActionLine(doc.Id, targetIndex, false));
+                sb.AppendLine(source);
+            }
+        }
+
+        string action = targetIndex == null ? "update" : "index";
         StringContent content = new StringContent(sb.ToString(), Encoding.UTF8, "application/x-ndjson");
         HttpResponseMessage response = await _http.PostAsync("_bulk", content, ct);
         string responseBody = await response.Content.ReadAsStringAsync(ct);
-        EnsureSuccessfulHttpResponse(response, "bulk index", responseBody);
-        return ValidateBulkResponse(responseBody, "index", documents.Count);
+        EnsureSuccessfulHttpResponse(response, $"bulk {action}", responseBody);
+        return ReadBulkResponse(responseBody, action, documents.Count);
     }
 
     internal static string BuildIndexActionLine(long id, string index, bool requireAlias) {
@@ -540,6 +742,11 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
             : new { index = new { _index = index, _id = id } };
         return JsonSerializer.Serialize(action, JsonOptions);
     }
+
+    internal static string BuildUpsertActionLine(long id, string alias) =>
+        JsonSerializer.Serialize(
+            new { update = new { _index = alias, _id = id, require_alias = true } },
+            JsonOptions);
 
     private async Task<int> BulkDeleteAsync(IReadOnlyCollection<long> ids, CancellationToken ct) {
         if (ids.Count == 0) return 0;
@@ -589,10 +796,12 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
             HasImage = data.HasImage,
             Image = data.Image ?? "",
             MeasureUnitId = data.MeasureUnitId,
-            Available = data.AvailableQtyUk > 0 ||
-                        data.AvailableQtyUkVat > 0 ||
-                        data.AvailableQtyPl > 0 ||
-                        data.AvailableQtyPlVat > 0,
+            Available = data.HasRetailConfiguration
+                ? data.AvailableQtyUk > 0 ||
+                  data.AvailableQtyUkVat > 0 ||
+                  data.AvailableQtyPl > 0 ||
+                  data.AvailableQtyPlVat > 0
+                : data.AvailableQty > 0,
             AvailableQtyUk = data.AvailableQtyUk + data.AvailableQtyUkVat,
             AvailableQtyUkVat = data.AvailableQtyUkVat,
             AvailableQtyPl = data.AvailableQtyPl + data.AvailableQtyPlVat,
@@ -605,9 +814,6 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
             SlugNetUid = data.SlugNetUid.ToString(),
             SlugUrl = data.SlugUrl ?? "",
             SlugLocale = data.SlugLocale ?? "",
-            RetailPrice = data.RetailPrice,
-            RetailPriceVat = data.RetailPriceVat,
-            RetailCurrencyCode = data.RetailCurrencyCode ?? "EUR",
             UpdatedAt = data.Updated
         };
     }

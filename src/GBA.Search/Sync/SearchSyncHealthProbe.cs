@@ -18,7 +18,9 @@ public sealed record SearchSyncHealthSnapshot(
     DateTime? LastSyncUtc,
     double? LagSeconds,
     bool Stale,
-    string? Error);
+    string? Error,
+    bool RetailConfigurationMissing = false,
+    string? Warning = null);
 
 /// <summary>
 /// Evaluates both Elasticsearch availability and freshness of the last successful
@@ -30,6 +32,9 @@ public sealed class SearchSyncHealthProbe(
     IOptions<SyncSettings> syncSettings,
     ILogger<SearchSyncHealthProbe> logger) {
     private static readonly TimeSpan MaxCoveredSyncDuration = TimeSpan.FromMinutes(30);
+
+    public const string RetailConfigurationMissingWarning =
+        "Retail configuration is missing: search availability uses total sellable stock and regional quantities are 0.";
 
     internal static bool IsCoveredByRunningSync(
         DateTime watermarkUtc,
@@ -82,6 +87,11 @@ public sealed class SearchSyncHealthProbe(
                         : $"Elasticsearch product sync is stale by " +
                           $"{lagSeconds:0} seconds.";
 
+            bool retailConfigurationMissing = string.Equals(
+                await syncStateStore.GetMarkerAsync(SearchSyncMarkers.RetailConfiguration, ct),
+                ProductSyncRepository.MissingRetailConfigurationSignature,
+                StringComparison.Ordinal);
+
             return new SearchSyncHealthSnapshot(
                 healthy,
                 indexExists,
@@ -89,7 +99,9 @@ public sealed class SearchSyncHealthProbe(
                 hasWatermark ? watermark : null,
                 lagSeconds,
                 stale,
-                error);
+                error,
+                retailConfigurationMissing,
+                retailConfigurationMissing ? RetailConfigurationMissingWarning : null);
         } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
             throw;
         } catch (Exception exception) {

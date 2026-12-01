@@ -7,13 +7,13 @@ using GBA.Common.WebApi;
 using GBA.Common.WebApi.RoutingConfiguration.Maps;
 using GBA.Search.Elasticsearch;
 using GBA.Search.Models;
+using GBA.Search.Services;
 using GBA.Search.Sync;
 using GBA.Common.IdentityConfiguration.Policies;
 using GBA.Common.Middleware;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.AspNetCore.OutputCaching;
 using Microsoft.AspNetCore.RateLimiting;
 
 namespace GBA.Ecommerce.Controllers;
@@ -21,15 +21,14 @@ namespace GBA.Ecommerce.Controllers;
 [AssignControllerRoute(WebApiEnvironmnet.Current, WebApiVersion.ApiVersion1, "elasticsearch")]
 [Authorize(Policy = DefaultPolicies.ShopAdministrativePolicy)]
 public sealed class ElasticsearchController(
-    IElasticsearchIndexService indexService,
     IElasticsearchSyncService syncService,
     IElasticsearchProductSearchService searchService,
     SearchSyncHealthProbe searchSyncHealthProbe,
-    IOutputCacheStore outputCacheStore,
     IResponseFactory responseFactory) : WebApiControllerBase(responseFactory) {
     private const int _defaultSearchLimit = 20;
     private const int _maxSearchLimit = 100;
     private const int _maxSearchOffset = 5000;
+    private const string _searchRetryAfterSeconds = "5";
 
     [HttpGet]
     [Route("health")]
@@ -45,29 +44,15 @@ public sealed class ElasticsearchController(
             lastSyncUtc = snapshot.LastSyncUtc,
             lagSeconds = snapshot.LagSeconds,
             stale = snapshot.Stale,
-            error = snapshot.Error
+            error = snapshot.Error,
+            retailConfigurationMissing = snapshot.RetailConfigurationMissing,
+            warning = snapshot.Warning
         };
         return snapshot.Ready
             ? Ok(SuccessResponseBody(body))
             : ServiceUnavailableResponse(
                 snapshot.Error ?? "Elasticsearch product index is unavailable.",
                 body);
-    }
-
-    [HttpPost]
-    [Route("index/create")]
-    public async Task<IActionResult> CreateIndexAsync(CancellationToken ct) {
-        bool created = await indexService.CreateIndexAsync(ct);
-        await outputCacheStore.EvictByTagAsync("products", ct);
-        return Ok(SuccessResponseBody(new { created }));
-    }
-
-    [HttpDelete]
-    [Route("index/delete")]
-    public async Task<IActionResult> DeleteIndexAsync(CancellationToken ct) {
-        bool deleted = await indexService.DeleteIndexAsync(ct);
-        await outputCacheStore.EvictByTagAsync("products", ct);
-        return Ok(SuccessResponseBody(new { deleted }));
     }
 
     [HttpPost]
@@ -102,11 +87,18 @@ public sealed class ElasticsearchController(
         [FromQuery] int offset = 0,
         CancellationToken ct = default) {
 
+        if (offset > _maxSearchOffset) {
+            return Ok(SuccessResponseBody(ProductSearchResult.Empty));
+        }
+
         string locale = RouteData.Values["culture"]?.ToString() ?? "uk";
         int esLimit = limit <= 0 ? _defaultSearchLimit : Math.Min(limit, _maxSearchLimit);
-        int esOffset = offset < 0 ? 0 : Math.Min(offset, _maxSearchOffset);
-        ProductSearchResult result = await searchService.SearchAsync(query, locale, esLimit, esOffset, ct);
-        return Ok(SuccessResponseBody(result));
+        try {
+            ProductSearchResult result = await searchService.SearchAsync(query, locale, esLimit, Math.Max(offset, 0), ct);
+            return Ok(SuccessResponseBody(result));
+        } catch (SearchBackendUnavailableException) {
+            return SearchUnavailableResponse();
+        }
     }
 
     [HttpGet]
@@ -118,8 +110,21 @@ public sealed class ElasticsearchController(
         CancellationToken ct = default) {
 
         string locale = RouteData.Values["culture"]?.ToString() ?? "uk";
-        ElasticsearchDebugResult result = await searchService.SearchDebugAsync(query, locale, limit, offset, ct);
-        return Ok(SuccessResponseBody(result));
+        int esLimit = limit <= 0 ? _defaultSearchLimit : Math.Min(limit, _maxSearchLimit);
+        int esOffset = Math.Clamp(offset, 0, _maxSearchOffset);
+        try {
+            ElasticsearchDebugResult result = await searchService.SearchDebugAsync(query, locale, esLimit, esOffset, ct);
+            return Ok(SuccessResponseBody(result));
+        } catch (SearchBackendUnavailableException) {
+            return SearchUnavailableResponse();
+        }
+    }
+
+    private IActionResult SearchUnavailableResponse() {
+        Response.Headers.RetryAfter = _searchRetryAfterSeconds;
+        return StatusCode(
+            StatusCodes.Status503ServiceUnavailable,
+            ErrorResponseBody("Search is temporarily unavailable.", HttpStatusCode.ServiceUnavailable));
     }
 
     private IActionResult ServiceUnavailableResponse(

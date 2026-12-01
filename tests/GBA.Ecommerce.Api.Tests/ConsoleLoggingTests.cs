@@ -81,6 +81,21 @@ public sealed class ConsoleLoggingTests {
 
     private static void ThrowTimeout(SqlException exception) => throw exception;
 
+    [Fact]
+    public void Structured_record_carries_the_client_address_of_the_request_scope() {
+        using LogFactory factory = CreateFactory();
+        using NLogLoggerFactory loggerFactory = new(new NLogProviderOptions(), factory);
+        ILogger<RetailPricingContextMonitor> logger = loggerFactory.CreateLogger<RetailPricingContextMonitor>();
+
+        using (ScopeContext.PushProperty(GBA.Common.Middleware.RequestLoggingMiddleware.ClientIpProperty, "203.0.113.7")) {
+            logger.LogWarning("inside a request");
+        }
+
+        using JsonDocument structured = JsonDocument.Parse(
+            Assert.Single(factory.Configuration!.FindTargetByName<MemoryTarget>("jsonFile").Logs));
+        Assert.Equal("203.0.113.7", structured.RootElement.GetProperty("requestIp").GetString());
+    }
+
     private static LogFactory CreateFactory() {
         string path = Path.Combine(CheckoutSqlFixture.FindRepositoryRoot(), "src/GBA.Ecommerce/nlog.config");
         XDocument document = XDocument.Load(path);
