@@ -1,4 +1,5 @@
 using System;
+using GBA.Common.Exceptions.CustomExceptions;
 using GBA.Domain.Entities;
 using GBA.Domain.Entities.Clients;
 using GBA.Domain.Repositories.Clients.Contracts;
@@ -34,7 +35,7 @@ public static class ShopClientAgreements {
         }
 
         if (clientAgreement?.Agreement?.Organization == null)
-            throw new ArgumentException(RequiredMessage);
+            throw new ShopRejectionException(ShopRejection.AgreementRequired, RequiredMessage);
 
         return (clientAgreement, workplace);
     }

@@ -363,4 +363,37 @@
     <data name="INTERNAL_MOVEMENT_OF_FUNDS_END" xml:space="preserve">
         <value>Синхронізація Внутрішнього переміщення грошових коштів завершено</value>
     </data>
+    <data name="ShopRejection_offer_not_found" xml:space="preserve">
+        <value>Такої пропозиції не існує</value>
+    </data>
+    <data name="ShopRejection_offer_expired" xml:space="preserve">
+        <value>Пропозиція вже не активна</value>
+    </data>
+    <data name="ShopRejection_offer_processed" xml:space="preserve">
+        <value>Пропозиція вже оброблена</value>
+    </data>
+    <data name="ShopRejection_product_not_available" xml:space="preserve">
+        <value>Цей товар зараз недоступний для замовлення на сайті</value>
+    </data>
+    <data name="ShopRejection_product_not_priced" xml:space="preserve">
+        <value>Для цього товару не встановлено ціну за вашим договором, тому його неможливо замовити</value>
+    </data>
+    <data name="ShopRejection_cart_line_not_found" xml:space="preserve">
+        <value>Цієї позиції вже немає у вашому кошику. Оновіть кошик і спробуйте ще раз</value>
+    </data>
+    <data name="ShopRejection_agreement_required" xml:space="preserve">
+        <value>Не знайдено чинного договору для оформлення замовлень. Зверніться до вашого менеджера</value>
+    </data>
+    <data name="ShopRejection_delivery_recipient_invalid" xml:space="preserve">
+        <value>Отримувача не знайдено. Оберіть отримувача ще раз</value>
+    </data>
+    <data name="ShopRejection_delivery_address_invalid" xml:space="preserve">
+        <value>Адресу доставки не знайдено. Оберіть адресу ще раз</value>
+    </data>
+    <data name="ShopRejection_pre_order_invalid" xml:space="preserve">
+        <value>Не вдалося оформити передзамовлення: не вказано товар</value>
+    </data>
+    <data name="ShopRejection_quantity_invalid" xml:space="preserve">
+        <value>Кількість товару вказано неправильно</value>
+    </data>
 </root>

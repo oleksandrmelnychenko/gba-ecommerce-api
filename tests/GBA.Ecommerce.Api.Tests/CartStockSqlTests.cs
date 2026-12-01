@@ -123,7 +123,7 @@ public sealed class CartStockSqlTests(CheckoutSqlFixture fixture) {
         Assert.Equal(3d, ReservedInCarts(scenario, new List<Shopper> { shopper }));
         Assert.Equal(7d, FreeStock(scenario));
 
-        await Assert.ThrowsAsync<ArgumentException>(() => NewCartService().Add(
+        await Assert.ThrowsAsync<ShopRejectionException>(() => NewCartService().Add(
             new List<OrderItem> { NewLine(scenario.ProductNetUid, 1), NewLine(scenario.HiddenProductNetUid, 1) },
             shopper.ClientNetUid,
             false));

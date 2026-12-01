@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using GBA.Common.Exceptions.CustomExceptions;
 using GBA.Domain.Entities;
 using GBA.Domain.Entities.Agreements;
 using GBA.Domain.Entities.Clients;
@@ -41,9 +42,10 @@ public sealed class ShopClientAgreementsTests {
 
     [Fact]
     public void A_cart_context_without_any_agreement_is_a_bad_request() {
-        ArgumentException exception = Assert.Throws<ArgumentException>(() =>
+        ShopRejectionException exception = Assert.Throws<ShopRejectionException>(() =>
             ShopClientAgreements.ResolveWithWorkplace(_actor, _agreements.Object, Mock.Of<IWorkplaceRepository>()));
 
+        Assert.Same(ShopRejection.AgreementRequired, exception.Rejection);
         Assert.Equal(ShopClientAgreements.RequiredMessage, exception.Message);
     }
 

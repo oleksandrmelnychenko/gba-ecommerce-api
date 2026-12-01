@@ -8,9 +8,9 @@ using System.Net.Http;
 using System.Text.Json;
 using System.Threading.Tasks;
 using GBA.Common.Configuration;
+using GBA.Common.Exceptions.CustomExceptions;
 using GBA.Common.Helpers;
 using GBA.Common.Models;
-using GBA.Common.ResourceNames.ECommerce;
 using GBA.Domain.DbConnectionFactory.Contracts;
 using GBA.Domain.Entities;
 using GBA.Domain.Entities.Clients;
@@ -80,13 +80,13 @@ public sealed class OfferService : IOfferService {
         using IDbConnection connection = _connectionFactory.NewSqlConnection();
         ClientShoppingCart offer = _clientRepositoriesFactory.NewClientShoppingCartRepository(connection).GetByNetId(netId);
 
-        if (offer == null || !offer.IsOffer || offer.Deleted) throw new Exception(OfferResourceNames.OFFER_NOT_EXISTS);
+        if (offer == null || !offer.IsOffer || offer.Deleted) throw new ShopRejectionException(ShopRejection.OfferNotFound);
         if (!_clientResourceAccessService.CanAccessClientOrAgreement(actorNetId, offer.ClientAgreement.NetUid))
             throw new UnauthorizedAccessException();
 
-        if (offer.ValidUntil < DateTime.Now.Date) throw new Exception(OfferResourceNames.OFFER_EXPIRED);
+        if (offer.ValidUntil < DateTime.Now.Date) throw new ShopRejectionException(ShopRejection.OfferExpired);
 
-        if (offer.IsOfferProcessed) throw new Exception(OfferResourceNames.OFFER_PROCESSED);
+        if (offer.IsOfferProcessed) throw new ShopRejectionException(ShopRejection.OfferProcessed);
 
         StampFirstView(connection, offer);
 
@@ -102,11 +102,11 @@ public sealed class OfferService : IOfferService {
         using IDbConnection connection = _connectionFactory.NewSqlConnection();
         ClientShoppingCart offer = _clientRepositoriesFactory.NewClientShoppingCartRepository(connection).GetByNetId(netId);
 
-        if (offer == null || !offer.IsOffer || offer.Deleted) throw new Exception(OfferResourceNames.OFFER_NOT_EXISTS);
+        if (offer == null || !offer.IsOffer || offer.Deleted) throw new ShopRejectionException(ShopRejection.OfferNotFound);
 
-        if (offer.ValidUntil < DateTime.Now.Date) throw new Exception(OfferResourceNames.OFFER_EXPIRED);
+        if (offer.ValidUntil < DateTime.Now.Date) throw new ShopRejectionException(ShopRejection.OfferExpired);
 
-        if (offer.IsOfferProcessed) throw new Exception(OfferResourceNames.OFFER_PROCESSED);
+        if (offer.IsOfferProcessed) throw new ShopRejectionException(ShopRejection.OfferProcessed);
 
         StampFirstView(connection, offer);
 
@@ -174,20 +174,20 @@ public sealed class OfferService : IOfferService {
             ClientShoppingCart offer = shoppingCartRepository.GetByNetId(clientShoppingCart.NetUid);
 
             if (offer == null)
-                throw new Exception(OfferResourceNames.OFFER_NOT_EXISTS);
+                throw new ShopRejectionException(ShopRejection.OfferNotFound);
             if (!offer.IsOffer || offer.Deleted)
-                throw new Exception(OfferResourceNames.OFFER_NOT_EXISTS);
+                throw new ShopRejectionException(ShopRejection.OfferNotFound);
             if (offer.IsOfferProcessed)
-                throw new Exception(OfferResourceNames.OFFER_PROCESSED);
+                throw new ShopRejectionException(ShopRejection.OfferProcessed);
             if (offer.ValidUntil < DateTime.Now.Date)
-                throw new Exception(OfferResourceNames.OFFER_EXPIRED);
+                throw new ShopRejectionException(ShopRejection.OfferExpired);
             if (!CheckoutTransaction.Suppressed(() =>
                     _clientResourceAccessService.CanAccessClientOrAgreement(clientNetId, offer.ClientAgreement.NetUid)))
                 throw new UnauthorizedAccessException();
 
             List<(OrderItem Source, OrderItem Item)> selectedOrderItems = BuildCanonicalOfferItems(offer, clientShoppingCart);
             if (!shoppingCartRepository.TrySetProcessedByNetId(clientShoppingCart.NetUid))
-                throw new Exception(OfferResourceNames.OFFER_PROCESSED);
+                throw new ShopRejectionException(ShopRejection.OfferProcessed);
 
             ClientShoppingCart currentCart = addCurrentCartItems
                 ? LockCurrentCart(connection, shoppingCartRepository, clientNetId, offer)
@@ -209,7 +209,7 @@ public sealed class OfferService : IOfferService {
             };
 
             if (order.ClientAgreement?.Agreement?.Organization == null)
-                throw new ArgumentException("A valid client agreement is required.");
+                throw new ShopRejectionException(ShopRejection.AgreementRequired, ShopClientAgreements.RequiredMessage);
 
             order.ClientAgreementId = order.ClientAgreement.Id;
 
@@ -419,7 +419,7 @@ public sealed class OfferService : IOfferService {
                 clientNetId,
                 _clientRepositoriesFactory.NewClientAgreementRepository(connection),
                 _clientRepositoriesFactory.NewWorkplaceRepository(connection));
-        } catch (ArgumentException) {
+        } catch (ShopRejectionException) {
             return null;
         }
 

@@ -6,6 +6,7 @@ using System.Net.Http;
 using System.Text.Json;
 using System.Threading.Tasks;
 using GBA.Common.Configuration;
+using GBA.Common.Exceptions.CustomExceptions;
 using GBA.Common.Helpers;
 using GBA.Common.Models;
 using GBA.Domain.DbConnectionFactory.Contracts;
@@ -40,10 +41,11 @@ public sealed class PreOrderService : IPreOrderService {
     }
 
     public async Task<PreOrder> AddNewPreOrder(PreOrder preOrder, Guid clientNetId) {
-        if (preOrder == null) throw new Exception("Entity can not be null");
+        if (preOrder == null)
+            throw new ShopRejectionException(ShopRejection.PreOrderInvalid, "Entity can not be null");
 
         if (preOrder.Product == null || preOrder.Product.IsNew())
-            throw new Exception("Product need to be specified");
+            throw new ShopRejectionException(ShopRejection.PreOrderInvalid, "Product need to be specified");
 
         PreOrder committedPreOrder;
         using (IDbConnection connection = _connectionFactory.NewSqlConnection()) {

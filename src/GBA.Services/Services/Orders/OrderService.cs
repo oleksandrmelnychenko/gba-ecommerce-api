@@ -11,6 +11,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
 using GBA.Common.Configuration;
+using GBA.Common.Exceptions.CustomExceptions;
 using GBA.Common.Helpers;
 using GBA.Common.Models;
 using GBA.Common.ResourceNames;
@@ -285,9 +286,15 @@ public sealed class OrderService : IOrderService {
             storage.OrganizationId.Value,
             withVat);
         if (!EcommercePurchasability.IsPurchasable(product))
-            throw new ArgumentException(EcommercePurchasability.NotAvailableMessage);
+            throw new ShopRejectionException(
+                ShopRejection.ProductNotAvailable,
+                EcommercePurchasability.NotAvailableMessage,
+                productNetId.ToString());
         if (!EcommercePurchasability.HasSellablePrice(product))
-            throw new ArgumentException(EcommercePurchasability.NotPricedMessage);
+            throw new ShopRejectionException(
+                ShopRejection.ProductNotPriced,
+                EcommercePurchasability.NotPricedMessage,
+                productNetId.ToString());
 
         decimal exchangeRateAmount = ResolveLiveProductExchangeRate(
             connection,
@@ -347,9 +354,15 @@ public sealed class OrderService : IOrderService {
             clientAgreement.Agreement.CurrencyId,
             clientAgreement.Agreement.OrganizationId);
         if (!EcommercePurchasability.IsPurchasable(product))
-            throw new ArgumentException(EcommercePurchasability.NotAvailableMessage);
+            throw new ShopRejectionException(
+                ShopRejection.ProductNotAvailable,
+                EcommercePurchasability.NotAvailableMessage,
+                productNetId.ToString());
         if (!EcommercePurchasability.HasSellablePrice(product))
-            throw new ArgumentException(EcommercePurchasability.NotPricedMessage);
+            throw new ShopRejectionException(
+                ShopRejection.ProductNotPriced,
+                EcommercePurchasability.NotPricedMessage,
+                productNetId.ToString());
 
         decimal exchangeRateAmount = ResolveLiveProductExchangeRate(
             connection,
@@ -461,7 +474,7 @@ public sealed class OrderService : IOrderService {
             };
 
             if (order.ClientAgreement?.Agreement?.Organization == null)
-                throw new ArgumentException(ShopClientAgreements.RequiredMessage);
+                throw new ShopRejectionException(ShopRejection.AgreementRequired, ShopClientAgreements.RequiredMessage);
 
             order.ClientAgreementId = order.ClientAgreement.Id;
 
@@ -638,7 +651,7 @@ public sealed class OrderService : IOrderService {
                 ? _clientRepositoriesFactory.NewClientAgreementRepository(connection).GetSelectedByWorkplaceNetId(clientNetId)
                 : ShopClientAgreements.Resolve(_clientRepositoriesFactory.NewClientAgreementRepository(connection), clientNetId);
             if (selectedClientAgreement?.Agreement?.Organization == null)
-                throw new ArgumentException(ShopClientAgreements.RequiredMessage);
+                throw new ShopRejectionException(ShopRejection.AgreementRequired, ShopClientAgreements.RequiredMessage);
 
             bool withVat = selectedClientAgreement.Agreement.WithVATAccounting;
 
@@ -660,7 +673,7 @@ public sealed class OrderService : IOrderService {
             if (requested.DeliveryRecipient != null && requested.DeliveryRecipient.NetUid != Guid.Empty) {
                 if (!CheckoutTransaction.Suppressed(() =>
                         _clientResourceAccessService.CanAccessDeliveryRecipient(clientNetId, requested.DeliveryRecipient.NetUid)))
-                    throw new ArgumentException("Delivery recipient is invalid.");
+                    throw new ShopRejectionException(ShopRejection.DeliveryRecipientInvalid, "Delivery recipient is invalid.");
 
                 DeliveryRecipient recipient = _deliveryRepositoriesFactory
                     .NewDeliveryRecipientRepository(connection)
@@ -668,7 +681,7 @@ public sealed class OrderService : IOrderService {
                 sale.DeliveryRecipient = recipient;
                 sale.DeliveryRecipientId = recipient.Id;
             } else if (requested.DeliveryRecipientId.HasValue) {
-                throw new ArgumentException("Delivery recipient is invalid.");
+                throw new ShopRejectionException(ShopRejection.DeliveryRecipientInvalid, "Delivery recipient is invalid.");
             } else {
                 sale.DeliveryRecipient = NewDeliveryRecipient(requested.DeliveryRecipient);
             }
@@ -676,19 +689,19 @@ public sealed class OrderService : IOrderService {
             if (requested.DeliveryRecipientAddress != null && requested.DeliveryRecipientAddress.NetUid != Guid.Empty) {
                 if (!CheckoutTransaction.Suppressed(() =>
                         _clientResourceAccessService.CanAccessDeliveryRecipientAddress(clientNetId, requested.DeliveryRecipientAddress.NetUid)))
-                    throw new ArgumentException("Delivery recipient address is invalid.");
+                    throw new ShopRejectionException(ShopRejection.DeliveryAddressInvalid, "Delivery recipient address is invalid.");
 
                 DeliveryRecipientAddress address = _deliveryRepositoriesFactory
                     .NewDeliveryRecipientAddressRepository(connection)
                     .GetByNetId(requested.DeliveryRecipientAddress.NetUid);
                 if (sale.DeliveryRecipient == null ||
                     address.DeliveryRecipientId != sale.DeliveryRecipient.Id)
-                    throw new ArgumentException("Delivery recipient address is invalid.");
+                    throw new ShopRejectionException(ShopRejection.DeliveryAddressInvalid, "Delivery recipient address is invalid.");
 
                 sale.DeliveryRecipientAddress = address;
                 sale.DeliveryRecipientAddressId = address.Id;
             } else if (requested.DeliveryRecipientAddressId.HasValue) {
-                throw new ArgumentException("Delivery recipient address is invalid.");
+                throw new ShopRejectionException(ShopRejection.DeliveryAddressInvalid, "Delivery recipient address is invalid.");
             } else {
                 sale.DeliveryRecipientAddress = NewDeliveryRecipientAddress(requested.DeliveryRecipientAddress);
             }
@@ -747,7 +760,7 @@ public sealed class OrderService : IOrderService {
                 OrderItem cartItem = currentCart.OrderItems
                     .SingleOrDefault(item => item.NetUid == requestedItem.NetUid);
                 if (cartItem == null)
-                    throw new ArgumentException("Order item is not part of the current shopping cart.");
+                    throw new ShopRejectionException(ShopRejection.CartLineNotFound, "Order item is not part of the current shopping cart.");
 
                 ApplyAuthoritativeClientProduct(connection, selectedClientAgreement, cartItem);
                 authorizedOrderItems.Add(cartItem);

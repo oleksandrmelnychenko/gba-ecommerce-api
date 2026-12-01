@@ -2,6 +2,7 @@ using System;
 using System.Linq;
 using System.Net;
 using System.Threading.Tasks;
+using GBA.Common.Exceptions.CustomExceptions;
 using GBA.Common.ResponseBuilder.Contracts;
 using GBA.Common.WebApi;
 using GBA.Common.WebApi.RoutingConfiguration.Maps;
@@ -56,7 +57,7 @@ public sealed class PublicOffersController(
                 offer.TotalAmount,
                 offer.TotalLocalAmount,
             }));
-        } catch (Exception exc) {
+        } catch (ShopRejectionException exc) {
             // not-exists / expired / processed all collapse to 404 for an anonymous caller —
             // a dead link must not reveal WHY it is dead; the real cause goes to the log.
             logger.LogWarning(exc, "Public offer link {NetId} rejected", netId);

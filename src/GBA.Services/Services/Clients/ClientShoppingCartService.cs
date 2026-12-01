@@ -102,9 +102,15 @@ public sealed class ClientShoppingCartService : IClientShoppingCartService {
             clientAgreement.Agreement.CurrencyId,
             clientAgreement.Agreement.OrganizationId);
         if (!EcommercePurchasability.IsPurchasable(product))
-            throw new ArgumentException(EcommercePurchasability.NotAvailableMessage);
+            throw new ShopRejectionException(
+                ShopRejection.ProductNotAvailable,
+                EcommercePurchasability.NotAvailableMessage,
+                productNetId.ToString());
         if (!EcommercePurchasability.HasSellablePrice(product))
-            throw new ArgumentException(EcommercePurchasability.NotPricedMessage);
+            throw new ShopRejectionException(
+                ShopRejection.ProductNotPriced,
+                EcommercePurchasability.NotPricedMessage,
+                productNetId.ToString());
 
         decimal exchangeRateAmount = ResolveLiveProductExchangeRate(
             connection,
@@ -194,11 +200,11 @@ public sealed class ClientShoppingCartService : IClientShoppingCartService {
 
     public Task<OrderItem> Add(OrderItem orderItem, Guid clientNetId, bool withVat, Guid? operationNetUid) {
         if (orderItem == null)
-            throw new Exception("OrderItem can not be empty.");
+            throw new ArgumentException("OrderItem can not be empty.");
         if (!orderItem.IsNew())
-            throw new Exception("Existing OrderItem is not valid input for current request.");
+            throw new ArgumentException("Existing OrderItem is not valid input for current request.");
         if (orderItem.ProductId.Equals(0) && orderItem.Product == null)
-            throw new Exception("Product need to be specified.");
+            throw new ArgumentException("Product need to be specified.");
         if (orderItem.Qty.Equals(0)) throw new Exception("You need to specify Qty of product that will be added.");
 
         CartInputSnapshot input = new(new[] { orderItem });
@@ -298,9 +304,9 @@ public sealed class ClientShoppingCartService : IClientShoppingCartService {
 
     public Task<OrderItem> Update(OrderItem orderItem, Guid clientNetId, bool withVat) {
         if (orderItem == null)
-            throw new Exception("OrderItem can not be empty.");
+            throw new ArgumentException("OrderItem can not be empty.");
         if (orderItem.IsNew())
-            throw new Exception("New OrderItem is not valid input for current request.");
+            throw new ArgumentException("New OrderItem is not valid input for current request.");
         ValidateRequestedQuantity(orderItem);
 
         CartInputSnapshot input = new(new[] { orderItem });
@@ -309,10 +315,10 @@ public sealed class ClientShoppingCartService : IClientShoppingCartService {
             CartContext context = ResolveCartContext(connection, clientNetId);
             IShoppingCartStockRepository stock = _clientRepositoriesFactory.NewShoppingCartStockRepository(connection);
             OpenCart cart = OpenExistingCart(connection, stock, context)
-                ?? throw new ArgumentException("Order item is not part of the current shopping cart.");
+                ?? throw new ShopRejectionException(ShopRejection.CartLineNotFound, "Order item is not part of the current shopping cart.");
 
             OrderItem current = cart.Items.SingleOrDefault(item => item.Id == orderItem.Id)
-                ?? throw new ArgumentException("Order item is not part of the current shopping cart.");
+                ?? throw new ShopRejectionException(ShopRejection.CartLineNotFound, "Order item is not part of the current shopping cart.");
 
             stock.LockProductStock(new[] { current.ProductId });
 
@@ -340,11 +346,11 @@ public sealed class ClientShoppingCartService : IClientShoppingCartService {
             CartContext context = ResolveCartContext(connection, clientNetId);
             IShoppingCartStockRepository stock = _clientRepositoriesFactory.NewShoppingCartStockRepository(connection);
             OpenCart cart = OpenExistingCart(connection, stock, context)
-                ?? throw new ArgumentException("Order item is not part of the current shopping cart.");
+                ?? throw new ShopRejectionException(ShopRejection.CartLineNotFound, "Order item is not part of the current shopping cart.");
 
             List<OrderItem> currentLines = requested
                 .Select(orderItem => cart.Items.SingleOrDefault(item => item.Id == orderItem.Id)
-                    ?? throw new ArgumentException("Order item is not part of the current shopping cart."))
+                    ?? throw new ShopRejectionException(ShopRejection.CartLineNotFound, "Order item is not part of the current shopping cart."))
                 .ToList();
 
             stock.LockProductStock(currentLines.Select(item => item.ProductId));
@@ -366,7 +372,7 @@ public sealed class ClientShoppingCartService : IClientShoppingCartService {
 
         try {
             context = ResolveCartContext(connection, netId);
-        } catch (ArgumentException) {
+        } catch (ShopRejectionException) {
             return Task.FromResult(Enumerable.Empty<OrderItem>());
         }
 
@@ -412,7 +418,7 @@ public sealed class ClientShoppingCartService : IClientShoppingCartService {
 
             try {
                 context = ResolveCartContext(connection, clientNetId);
-            } catch (ArgumentException) {
+            } catch (ShopRejectionException) {
                 return 0;
             }
 

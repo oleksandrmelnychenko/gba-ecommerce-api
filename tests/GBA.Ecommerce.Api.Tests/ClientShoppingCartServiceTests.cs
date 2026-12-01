@@ -1,4 +1,5 @@
 using System.Data;
+using GBA.Common.Exceptions.CustomExceptions;
 using GBA.Common.Search;
 using GBA.Domain.DbConnectionFactory.Contracts;
 using GBA.Domain.Entities;
@@ -54,11 +55,12 @@ public sealed class ClientShoppingCartServiceTests {
             connectionFactory.Object,
             clientRepositoriesFactory.Object);
 
-        ArgumentException exception = await Assert.ThrowsAsync<ArgumentException>(() => service.Add(
+        ShopRejectionException exception = await Assert.ThrowsAsync<ShopRejectionException>(() => service.Add(
             new OrderItem { ProductId = 41, Qty = 1 },
             actorNetId,
             withVat: false));
 
+        Assert.Same(ShopRejection.AgreementRequired, exception.Rejection);
         Assert.Equal("A valid client agreement is required.", exception.Message);
     }
 
