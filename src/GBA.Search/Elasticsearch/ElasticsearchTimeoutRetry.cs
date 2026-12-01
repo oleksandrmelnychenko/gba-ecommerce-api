@@ -1,4 +1,6 @@
 using System;
+using System.Net.Http;
+using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
@@ -39,6 +41,15 @@ internal sealed class ElasticsearchTimeoutRetry(ElasticsearchSettings settings, 
 
     internal static bool IsHttpTimeout(Exception exception) =>
         exception is TaskCanceledException { InnerException: TimeoutException };
+
+    internal static bool IsTransientConnectionFailure(Exception exception) {
+        Exception? cause = exception is TaskCanceledException ? exception.InnerException : exception;
+        return cause is HttpRequestException {
+            InnerException: SocketException {
+                SocketErrorCode: SocketError.TryAgain or SocketError.WouldBlock or SocketError.ConnectionRefused
+            }
+        };
+    }
 
     internal static TimeSpan GetTimeoutRetryDelay(
         int retryNumber,

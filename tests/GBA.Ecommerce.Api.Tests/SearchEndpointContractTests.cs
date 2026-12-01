@@ -118,6 +118,7 @@ public sealed class SearchEndpointContractTests {
                 index,
                 Mock.Of<ISearchSyncStateStore>(),
                 Options.Create(new SyncSettings()),
+                Options.Create(new ElasticsearchSettings()),
                 NullLogger<SearchSyncHealthProbe>.Instance),
             new ResponseFactory()));
     }

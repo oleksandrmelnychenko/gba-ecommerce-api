@@ -1,7 +1,5 @@
 using System;
 using System.Globalization;
-using System.Net.Http;
-using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 using GBA.Search.Configuration;
@@ -147,15 +145,9 @@ public sealed class ProductSearchSyncBackgroundService : BackgroundService {
             : null;
     }
 
-    private static bool IsTransientWatermarkReadFailure(Exception exception) {
-        if (ElasticsearchTimeoutRetry.IsHttpTimeout(exception)) return true;
-        Exception? cause = exception is TaskCanceledException ? exception.InnerException : exception;
-        return cause is HttpRequestException {
-            InnerException: SocketException {
-                SocketErrorCode: SocketError.TryAgain or SocketError.WouldBlock or SocketError.ConnectionRefused
-            }
-        };
-    }
+    private static bool IsTransientWatermarkReadFailure(Exception exception) =>
+        ElasticsearchTimeoutRetry.IsHttpTimeout(exception) ||
+        ElasticsearchTimeoutRetry.IsTransientConnectionFailure(exception);
 
     private static async Task<bool> DelayAsync(TimeSpan delay, CancellationToken ct) {
         try {

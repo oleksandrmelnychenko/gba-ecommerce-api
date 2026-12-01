@@ -75,6 +75,7 @@ public sealed partial class ElasticsearchSyncSafetyTests {
             index,
             state,
             Options.Create(new SyncSettings { LagWarningSeconds = 60 }),
+            ProbeOptions,
             new CollectingLogger<SearchSyncHealthProbe>());
         SearchSyncHealthSnapshot snapshot = await probe.GetSnapshotAsync();
         Assert.True(snapshot.Ready);

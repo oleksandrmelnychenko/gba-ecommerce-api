@@ -126,6 +126,7 @@ public sealed partial class ElasticsearchSyncSafetyTests {
             index,
             state,
             Options.Create(new SyncSettings { LagWarningSeconds = 1 }),
+            ProbeOptions,
             new CollectingLogger<SearchSyncHealthProbe>());
         SearchSyncHealthSnapshot snapshot = await probe.GetSnapshotAsync();
 
@@ -158,6 +159,7 @@ public sealed partial class ElasticsearchSyncSafetyTests {
             index,
             state,
             Options.Create(new SyncSettings { LagWarningSeconds = 1 }),
+            ProbeOptions,
             new CollectingLogger<SearchSyncHealthProbe>());
         SearchSyncHealthSnapshot snapshot = await probe.GetSnapshotAsync();
 

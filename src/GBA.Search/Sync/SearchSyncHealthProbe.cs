@@ -30,8 +30,10 @@ public sealed class SearchSyncHealthProbe(
     IElasticsearchIndexService indexService,
     ISearchSyncStateStore syncStateStore,
     IOptions<SyncSettings> syncSettings,
+    IOptions<ElasticsearchSettings> elasticsearchSettings,
     ILogger<SearchSyncHealthProbe> logger) {
     private static readonly TimeSpan MaxCoveredSyncDuration = TimeSpan.FromMinutes(30);
+    private readonly ElasticsearchTimeoutRetry _retry = new(elasticsearchSettings.Value, logger);
 
     public const string RetailConfigurationMissingWarning =
         "Retail configuration is missing: search availability uses total sellable stock and regional quantities are 0.";
@@ -58,10 +60,16 @@ public sealed class SearchSyncHealthProbe(
     public async Task<SearchSyncHealthSnapshot> GetSnapshotAsync(
         CancellationToken ct = default) {
         try {
-            bool healthy = await indexService.IsHealthyAsync(ct);
-            bool indexExists = healthy &&
-                               await indexService.IndexExistsAsync(ct);
-            DateTime watermark = await syncStateStore.GetWatermarkAsync(ct);
+            if (!await indexService.IsHealthyAsync(ct)) {
+                return Unavailable("Elasticsearch cluster is unavailable.");
+            }
+
+            bool indexExists = await indexService.IndexExistsAsync(ct);
+            DateTime watermark = await _retry.ExecuteAsync(
+                "readiness watermark read",
+                syncStateStore.GetWatermarkAsync,
+                ct,
+                ElasticsearchTimeoutRetry.IsTransientConnectionFailure);
             bool hasWatermark = watermark != DateTime.MinValue;
             double? lagSeconds = hasWatermark
                 ? Math.Max(
@@ -74,14 +82,12 @@ public sealed class SearchSyncHealthProbe(
             bool stale = !hasWatermark ||
                          lagSeconds > lagLimitSeconds
                          && !IsCoveredByRunningSync(watermark, SearchSyncActivity.RunningSinceUtc, DateTime.UtcNow, lagLimitSeconds);
-            bool ready = healthy && indexExists && !stale;
+            bool ready = indexExists && !stale;
 
             string? error = ready
                 ? null
-                : !healthy
-                    ? "Elasticsearch cluster is unavailable."
-                    : !indexExists
-                        ? "Elasticsearch product index is unavailable."
+                : !indexExists
+                    ? "Elasticsearch product index is unavailable."
                     : !hasWatermark
                         ? "Elasticsearch product sync has no successful watermark."
                         : $"Elasticsearch product sync is stale by " +
@@ -93,7 +99,7 @@ public sealed class SearchSyncHealthProbe(
                 StringComparison.Ordinal);
 
             return new SearchSyncHealthSnapshot(
-                healthy,
+                true,
                 indexExists,
                 ready,
                 hasWatermark ? watermark : null,
@@ -108,14 +114,10 @@ public sealed class SearchSyncHealthProbe(
             logger.LogError(
                 exception,
                 "Elasticsearch product readiness probe failed");
-            return new SearchSyncHealthSnapshot(
-                false,
-                false,
-                false,
-                null,
-                null,
-                true,
-                "Elasticsearch product index readiness check failed.");
+            return Unavailable("Elasticsearch product index readiness check failed.");
         }
     }
+
+    private static SearchSyncHealthSnapshot Unavailable(string error) =>
+        new(Healthy: false, IndexExists: false, Ready: false, LastSyncUtc: null, LagSeconds: null, Stale: true, Error: error);
 }

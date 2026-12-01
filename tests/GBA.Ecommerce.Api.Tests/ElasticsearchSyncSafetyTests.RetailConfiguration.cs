@@ -91,6 +91,7 @@ public sealed partial class ElasticsearchSyncSafetyTests {
                 RetailSignature = ProductSyncRepository.MissingRetailConfigurationSignature
             },
             Options.Create(new SyncSettings { LagWarningSeconds = 60 }),
+            ProbeOptions,
             new CollectingLogger<SearchSyncHealthProbe>());
         SearchIndexHealthCheck healthCheck = new(probe);
 
@@ -112,6 +113,7 @@ public sealed partial class ElasticsearchSyncSafetyTests {
                 RetailSignature = "retail-a"
             },
             Options.Create(new SyncSettings { LagWarningSeconds = 60 }),
+            ProbeOptions,
             new CollectingLogger<SearchSyncHealthProbe>());
         SearchIndexHealthCheck healthCheck = new(probe);
 
@@ -132,6 +134,7 @@ public sealed partial class ElasticsearchSyncSafetyTests {
                 RetailSignature = ProductSyncRepository.MissingRetailConfigurationSignature
             },
             Options.Create(new SyncSettings { LagWarningSeconds = 60 }),
+            ProbeOptions,
             new CollectingLogger<SearchSyncHealthProbe>());
         ElasticsearchController controller = CreateController(
             indexService,

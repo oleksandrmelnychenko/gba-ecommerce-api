@@ -23,6 +23,9 @@ using Moq;
 namespace GBA.Ecommerce.Api.Tests;
 
 public sealed partial class ElasticsearchSyncSafetyTests {
+    private static readonly IOptions<ElasticsearchSettings> ProbeOptions = Options.Create(
+        new ElasticsearchSettings { MaxRetries = 1, RetryBaseDelayMilliseconds = 1 });
+
     public ElasticsearchSyncSafetyTests() {
         ElasticsearchSyncService.ResetProcessState();
     }
@@ -112,7 +115,7 @@ public sealed partial class ElasticsearchSyncSafetyTests {
         Assert.Equal(1, handler.Writes);
         Assert.Equal(1, repository.ChangedCalls);
         Assert.Equal(0, repository.AllProductsCalls);
-        SearchSyncHealthProbe probe = new(index, state, schedule, new CollectingLogger<SearchSyncHealthProbe>());
+        SearchSyncHealthProbe probe = new(index, state, schedule, ProbeOptions, new CollectingLogger<SearchSyncHealthProbe>());
         SearchSyncHealthSnapshot snapshot = await probe.GetSnapshotAsync();
         Assert.True(snapshot.Healthy && snapshot.IndexExists && snapshot.Ready);
         Assert.False(snapshot.Stale);
@@ -292,7 +295,7 @@ public sealed partial class ElasticsearchSyncSafetyTests {
         Assert.Equal(1, logger.Count(LogLevel.Warning));
         Assert.Equal(0, logger.Count(LogLevel.Error));
         var settings = Options.Create(new SyncSettings());
-        SearchSyncHealthProbe probe = new(index, state, settings, new CollectingLogger<SearchSyncHealthProbe>());
+        SearchSyncHealthProbe probe = new(index, state, settings, ProbeOptions, new CollectingLogger<SearchSyncHealthProbe>());
         SearchSyncHealthSnapshot snapshot = await probe.GetSnapshotAsync();
         Assert.True(snapshot.Healthy && snapshot.IndexExists && snapshot.Ready);
         Assert.False(snapshot.Stale);
@@ -467,6 +470,98 @@ public sealed partial class ElasticsearchSyncSafetyTests {
         Assert.Equal(2, repository.DeletedCalls);
     }
 
+    [Theory]
+    [InlineData(SocketError.ConnectionRefused, 0, 0, HttpStatusCode.OK)]
+    [InlineData(SocketError.ConnectionRefused, 1, 1, HttpStatusCode.OK)]
+    [InlineData(SocketError.ConnectionRefused, 2, 1, HttpStatusCode.ServiceUnavailable)]
+    [InlineData(SocketError.AccessDenied, 1, 0, HttpStatusCode.ServiceUnavailable)]
+    public async Task ElasticsearchHealth_WatermarkConnectionFailure_ReportsReadiness(
+        SocketError socketError, int failedReads, int expectedWarnings, HttpStatusCode expectedStatus) {
+        DateTime watermark = DateTime.UtcNow.AddSeconds(-10);
+        var failure = new HttpRequestException("Watermark connection failed", new SocketException((int)socketError));
+        WatermarkHandler handler = new(watermark, failedReads, failure);
+        using HttpClient http = new(handler) { BaseAddress = new Uri("http://elasticsearch:9200/") };
+        SearchSyncStateStore state = new(http, ProbeOptions, new CollectingLogger<SearchSyncStateStore>());
+        TestElasticsearchIndexService index = new();
+        CollectingLogger<SearchSyncHealthProbe> logger = new();
+        SearchSyncHealthProbe probe = new(index, state, Options.Create(new SyncSettings()), ProbeOptions, logger);
+        ElasticsearchController controller = CreateController(index, Mock.Of<IElasticsearchSyncService>(), probe);
+
+        ObjectResult result = Assert.IsAssignableFrom<ObjectResult>(await controller.HealthAsync(CancellationToken.None));
+        IWebResponse envelope = Assert.IsAssignableFrom<IWebResponse>(result.Value);
+        JsonElement body = JsonSerializer.SerializeToElement(envelope.Body);
+        bool ready = expectedStatus == HttpStatusCode.OK;
+
+        Assert.Equal((int)expectedStatus, result.StatusCode);
+        Assert.Equal(expectedStatus, envelope.StatusCode);
+        Assert.Equal(ready, body.GetProperty("healthy").GetBoolean());
+        Assert.Equal(ready, body.GetProperty("indexExists").GetBoolean());
+        Assert.Equal(ready, body.GetProperty("ready").GetBoolean());
+        Assert.Equal(!ready, body.GetProperty("stale").GetBoolean());
+        if (ready) {
+            Assert.Equal(watermark, body.GetProperty("lastSyncUtc").GetDateTime());
+            Assert.InRange(body.GetProperty("lagSeconds").GetDouble(), 0, 300);
+            Assert.Equal(JsonValueKind.Null, body.GetProperty("error").ValueKind);
+        } else {
+            Assert.Equal(JsonValueKind.Null, body.GetProperty("lastSyncUtc").ValueKind);
+            Assert.Equal(JsonValueKind.Null, body.GetProperty("lagSeconds").ValueKind);
+            Assert.Equal("Elasticsearch product index readiness check failed.", body.GetProperty("error").GetString());
+        }
+        Assert.Equal(1 + expectedWarnings, handler.Reads);
+        Assert.Equal(0, handler.Writes);
+        Assert.Equal(expectedWarnings, logger.Count(LogLevel.Warning));
+        Assert.Equal(ready ? 0 : 1, logger.Count(LogLevel.Error));
+        Assert.All(logger.Entries, entry => Assert.Same(failure, entry.Exception));
+    }
+
+    [Fact]
+    public async Task ElasticsearchHealth_CancelledDuringWatermarkRetry_StopsTheProbe() {
+        using CancellationTokenSource request = new();
+        var failure = new HttpRequestException("Connection refused", new SocketException((int)SocketError.ConnectionRefused));
+        Mock<ISearchSyncStateStore> state = new(MockBehavior.Strict);
+        state.Setup(store => store.GetWatermarkAsync(request.Token)).ThrowsAsync(failure);
+        TestElasticsearchIndexService index = new();
+        CollectingLogger<SearchSyncHealthProbe> logger = new();
+        var options = Options.Create(new ElasticsearchSettings { MaxRetries = 1, RetryBaseDelayMilliseconds = 30000 });
+        SearchSyncHealthProbe probe = new(index, state.Object, Options.Create(new SyncSettings()), options, logger);
+        ElasticsearchController controller = CreateController(index, Mock.Of<IElasticsearchSyncService>(), probe);
+
+        Task<IActionResult> reading = controller.HealthAsync(request.Token);
+        request.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reading.WaitAsync(TimeSpan.FromSeconds(3)));
+        state.Verify(store => store.GetWatermarkAsync(request.Token), Times.Once);
+        Assert.Equal(1, logger.Count(LogLevel.Warning));
+        Assert.Equal(0, logger.Count(LogLevel.Error));
+    }
+
+    [Fact]
+    public async Task ElasticsearchHealth_UnavailableCluster_SkipsIndexAndWatermarkReads() {
+        Mock<IElasticsearchIndexService> index = new(MockBehavior.Strict);
+        index.Setup(service => service.IsHealthyAsync(It.IsAny<CancellationToken>())).ReturnsAsync(false);
+        Mock<ISearchSyncStateStore> state = new(MockBehavior.Strict);
+        CollectingLogger<SearchSyncHealthProbe> logger = new();
+        SearchSyncHealthProbe probe = new(index.Object, state.Object, Options.Create(new SyncSettings()), ProbeOptions, logger);
+        ElasticsearchController controller = CreateController(index.Object, Mock.Of<IElasticsearchSyncService>(), probe);
+
+        ObjectResult result = Assert.IsType<ObjectResult>(await controller.HealthAsync(CancellationToken.None));
+        IWebResponse envelope = Assert.IsAssignableFrom<IWebResponse>(result.Value);
+        JsonElement body = JsonSerializer.SerializeToElement(envelope.Body);
+
+        Assert.Equal(StatusCodes.Status503ServiceUnavailable, result.StatusCode);
+        Assert.False(body.GetProperty("healthy").GetBoolean());
+        Assert.False(body.GetProperty("indexExists").GetBoolean());
+        Assert.False(body.GetProperty("ready").GetBoolean());
+        Assert.True(body.GetProperty("stale").GetBoolean());
+        Assert.Equal(JsonValueKind.Null, body.GetProperty("lastSyncUtc").ValueKind);
+        Assert.Equal(JsonValueKind.Null, body.GetProperty("lagSeconds").ValueKind);
+        Assert.Equal("Elasticsearch cluster is unavailable.", body.GetProperty("error").GetString());
+        index.Verify(service => service.IsHealthyAsync(It.IsAny<CancellationToken>()), Times.Once);
+        index.VerifyNoOtherCalls();
+        state.VerifyNoOtherCalls();
+        Assert.Equal(0, logger.Count(LogLevel.Error));
+    }
+
     [Fact]
     public async Task SearchHealthProbe_StaleWatermark_IsNotReady() {
         TestSearchSyncStateStore state = new() {
@@ -476,6 +571,7 @@ public sealed partial class ElasticsearchSyncSafetyTests {
             new TestElasticsearchIndexService { Healthy = true },
             state,
             Options.Create(new SyncSettings { LagWarningSeconds = 60 }),
+            ProbeOptions,
             new CollectingLogger<SearchSyncHealthProbe>());
 
         SearchSyncHealthSnapshot snapshot = await probe.GetSnapshotAsync();
@@ -497,6 +593,7 @@ public sealed partial class ElasticsearchSyncSafetyTests {
             },
             state,
             Options.Create(new SyncSettings { LagWarningSeconds = 60 }),
+            ProbeOptions,
             new CollectingLogger<SearchSyncHealthProbe>());
 
         SearchSyncHealthSnapshot snapshot = await probe.GetSnapshotAsync();
@@ -533,6 +630,7 @@ public sealed partial class ElasticsearchSyncSafetyTests {
             indexService,
             new TestSearchSyncStateStore { Watermark = DateTime.UtcNow },
             Options.Create(new SyncSettings { LagWarningSeconds = 60 }),
+            ProbeOptions,
             new CollectingLogger<SearchSyncHealthProbe>());
         ElasticsearchController controller = CreateController(
             indexService,
@@ -563,6 +661,7 @@ public sealed partial class ElasticsearchSyncSafetyTests {
             indexService,
             new TestSearchSyncStateStore { Watermark = DateTime.MinValue },
             Options.Create(new SyncSettings { LagWarningSeconds = 60 }),
+            ProbeOptions,
             new CollectingLogger<SearchSyncHealthProbe>());
         ElasticsearchController controller = CreateController(
             indexService,
@@ -597,6 +696,7 @@ public sealed partial class ElasticsearchSyncSafetyTests {
             indexService,
             new TestSearchSyncStateStore { Watermark = DateTime.UtcNow },
             Options.Create(new SyncSettings { LagWarningSeconds = 60 }),
+            ProbeOptions,
             new CollectingLogger<SearchSyncHealthProbe>());
         ElasticsearchController controller = CreateController(
             indexService,
@@ -621,6 +721,7 @@ public sealed partial class ElasticsearchSyncSafetyTests {
             },
             new TestSearchSyncStateStore { Watermark = DateTime.UtcNow },
             Options.Create(new SyncSettings { LagWarningSeconds = 60 }),
+            ProbeOptions,
             new CollectingLogger<SearchSyncHealthProbe>());
         SearchIndexHealthCheck healthCheck = new(probe);
 
@@ -641,6 +742,7 @@ public sealed partial class ElasticsearchSyncSafetyTests {
                 Watermark = DateTime.UtcNow.AddMinutes(-10)
             },
             Options.Create(new SyncSettings { LagWarningSeconds = 60 }),
+            ProbeOptions,
             new CollectingLogger<SearchSyncHealthProbe>());
         SearchIndexHealthCheck healthCheck = new(probe);
 
@@ -661,6 +763,7 @@ public sealed partial class ElasticsearchSyncSafetyTests {
             },
             new TestSearchSyncStateStore { Watermark = DateTime.UtcNow },
             Options.Create(new SyncSettings { LagWarningSeconds = 60 }),
+            ProbeOptions,
             new CollectingLogger<SearchSyncHealthProbe>());
         SearchIndexHealthCheck healthCheck = new(probe);
 
@@ -681,6 +784,7 @@ public sealed partial class ElasticsearchSyncSafetyTests {
             },
             new TestSearchSyncStateStore { Watermark = DateTime.MinValue },
             Options.Create(new SyncSettings { LagWarningSeconds = 60 }),
+            ProbeOptions,
             new CollectingLogger<SearchSyncHealthProbe>());
         SearchIndexHealthCheck healthCheck = new(probe);
 
