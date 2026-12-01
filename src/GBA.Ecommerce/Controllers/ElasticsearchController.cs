@@ -14,7 +14,6 @@ using GBA.Common.Middleware;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.AspNetCore.OutputCaching;
 using Microsoft.AspNetCore.RateLimiting;
 
 namespace GBA.Ecommerce.Controllers;
@@ -22,11 +21,9 @@ namespace GBA.Ecommerce.Controllers;
 [AssignControllerRoute(WebApiEnvironmnet.Current, WebApiVersion.ApiVersion1, "elasticsearch")]
 [Authorize(Policy = DefaultPolicies.ShopAdministrativePolicy)]
 public sealed class ElasticsearchController(
-    IElasticsearchIndexService indexService,
     IElasticsearchSyncService syncService,
     IElasticsearchProductSearchService searchService,
     SearchSyncHealthProbe searchSyncHealthProbe,
-    IOutputCacheStore outputCacheStore,
     IResponseFactory responseFactory) : WebApiControllerBase(responseFactory) {
     private const int _defaultSearchLimit = 20;
     private const int _maxSearchLimit = 100;
@@ -56,22 +53,6 @@ public sealed class ElasticsearchController(
             : ServiceUnavailableResponse(
                 snapshot.Error ?? "Elasticsearch product index is unavailable.",
                 body);
-    }
-
-    [HttpPost]
-    [Route("index/create")]
-    public async Task<IActionResult> CreateIndexAsync(CancellationToken ct) {
-        bool created = await indexService.CreateIndexAsync(ct);
-        await outputCacheStore.EvictByTagAsync("products", ct);
-        return Ok(SuccessResponseBody(new { created }));
-    }
-
-    [HttpDelete]
-    [Route("index/delete")]
-    public async Task<IActionResult> DeleteIndexAsync(CancellationToken ct) {
-        bool deleted = await indexService.DeleteIndexAsync(ct);
-        await outputCacheStore.EvictByTagAsync("products", ct);
-        return Ok(SuccessResponseBody(new { deleted }));
     }
 
     [HttpPost]

@@ -13,14 +13,8 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- Polly for Circuit Breaker -->
-    <PackageReference Include="Polly" Version="8.7.0" />
-
     <!-- Dapper for sync queries -->
     <PackageReference Include="Dapper" Version="2.1.79" />
-
-    <!-- Russian stemming (Lucene.NET) -->
-    <PackageReference Include="Lucene.Net.Analysis.Common" Version="4.8.0-beta00016" />
   </ItemGroup>
 
   <ItemGroup>

@@ -21,6 +21,7 @@ public interface ISearchSyncStateStore {
     Task SetWatermarkAsync(DateTime watermarkUtc, CancellationToken ct = default);
     Task<string?> GetMarkerAsync(string name, CancellationToken ct = default);
     Task SetMarkerAsync(string name, string value, CancellationToken ct = default);
+    Task DeleteLegacyDocumentsAsync(CancellationToken ct = default);
 }
 
 public static class SearchSyncMarkers {
@@ -32,6 +33,7 @@ public static class SearchSyncMarkers {
 
 public sealed class SearchSyncStateStore : ISearchSyncStateStore {
     private const string DocId = "watermark";
+    private static readonly string[] LegacyDocumentIds = ["generation-control", "_probe"];
 
     private readonly HttpClient _http;
     private readonly string _stateIndex;
@@ -103,6 +105,20 @@ public sealed class SearchSyncStateStore : ISearchSyncStateStore {
             response,
             "sync marker write",
             responseBody);
+    }
+
+    public async Task DeleteLegacyDocumentsAsync(CancellationToken ct = default) {
+        foreach (string id in LegacyDocumentIds) {
+            HttpResponseMessage response = await _http.DeleteAsync($"{_stateIndex}/_doc/{id}", ct);
+            if (response.StatusCode == HttpStatusCode.NotFound) continue;
+
+            string responseBody = await response.Content.ReadAsStringAsync(ct);
+            ElasticsearchSyncService.EnsureSuccessfulHttpResponse(
+                response,
+                "legacy sync state removal",
+                responseBody);
+            _log.LogInformation("Removed legacy search sync state document {DocumentId}", id);
+        }
     }
 
     private static string MarkerDocId(string name) => $"marker-{name}";

@@ -15,8 +15,6 @@ using Microsoft.Extensions.Options;
 namespace GBA.Search.Elasticsearch;
 
 public interface IElasticsearchIndexService {
-    Task<bool> CreateIndexAsync(CancellationToken ct = default);
-    Task<bool> DeleteIndexAsync(CancellationToken ct = default);
     Task<bool> IndexExistsAsync(CancellationToken ct = default);
     Task<bool> IsHealthyAsync(CancellationToken ct = default);
 
@@ -96,17 +94,6 @@ public sealed class ElasticsearchIndexService : IElasticsearchIndexService {
         HttpResponseMessage response = await _http.GetAsync(_settings.IndexName, ct);
         return response.IsSuccessStatusCode;
     }
-
-    public async Task<bool> DeleteIndexAsync(CancellationToken ct = default) {
-        HttpResponseMessage response = await _http.DeleteAsync(_settings.IndexName, ct);
-        if (response.IsSuccessStatusCode) {
-            _log.LogInformation("Deleted index {Index}", _settings.IndexName);
-            return true;
-        }
-        return false;
-    }
-
-    public Task<bool> CreateIndexAsync(CancellationToken ct = default) => CreateIndexAsync(_settings.IndexName, ct);
 
     private async Task<bool> CreateIndexAsync(string indexName, CancellationToken ct) {
         object indexSettings = BuildIndexSettings();

@@ -165,6 +165,28 @@ public sealed partial class ElasticsearchSyncSafetyTests {
         Assert.True(snapshot.Ready, snapshot.Error);
     }
 
+    [Fact]
+    public async Task ScheduledSync_Startup_RemovesTheLegacyStateDocuments() {
+        TestSearchSyncStateStore state = new();
+        using ServiceProvider provider = ScheduleServices(state, Mock.Of<IElasticsearchSyncService>());
+        ProductSearchSyncBackgroundService worker = CreateWorker(provider, TimeProvider.System);
+
+        await worker.RemoveLegacyStateAsync(CancellationToken.None);
+
+        Assert.Equal(1, state.LegacyCleanups);
+    }
+
+    [Fact]
+    public async Task ScheduledSync_LegacyStateRemovalFailure_DoesNotStopTheSync() {
+        TestSearchSyncStateStore state = new() { LegacyCleanupError = new HttpRequestException("refused") };
+        using ServiceProvider provider = ScheduleServices(state, Mock.Of<IElasticsearchSyncService>());
+        ProductSearchSyncBackgroundService worker = CreateWorker(provider, TimeProvider.System);
+
+        await worker.RemoveLegacyStateAsync(CancellationToken.None);
+
+        Assert.Equal(1, state.LegacyCleanups);
+    }
+
     private static ServiceProvider ScheduleServices(TestSearchSyncStateStore state, IElasticsearchSyncService sync) =>
         new ServiceCollection()
             .AddSingleton<ISearchSyncStateStore>(state)

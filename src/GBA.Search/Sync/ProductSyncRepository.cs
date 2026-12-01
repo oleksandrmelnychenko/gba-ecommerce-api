@@ -121,12 +121,10 @@ SELECT
     ISNULL(p.DescriptionUA, '') AS DescriptionUA,
     ISNULL(p.MainOriginalNumber, '') AS MainOriginalNumber,
     ISNULL(p.Size, '') AS Size,
-    LTRIM(RTRIM(CONCAT(ISNULL(p.SynonymsUA, ''), ' ', ISNULL(p.SearchSynonymsUA, '')))) AS Synonyms,
     ISNULL(p.SearchName, '') AS SearchName,
     ISNULL(p.SearchNameUA, '') AS SearchNameUA,
     ISNULL(p.SearchDescription, '') AS SearchDescription,
     ISNULL(p.SearchDescriptionUA, '') AS SearchDescriptionUA,
-    ISNULL(p.SearchSize, '') AS SearchSize,
     ISNULL(p.PackingStandard, '') AS PackingStandard,
     ISNULL(p.OrderStandard, '') AS OrderStandard,
     ISNULL(p.UCGFEA, '') AS Ucgfea,
@@ -363,12 +361,10 @@ public sealed class ProductSyncData {
     public string DescriptionUA { get; set; } = string.Empty;
     public string MainOriginalNumber { get; set; } = string.Empty;
     public string Size { get; set; } = string.Empty;
-    public string Synonyms { get; set; } = string.Empty;
     public string SearchName { get; set; } = string.Empty;
     public string SearchNameUA { get; set; } = string.Empty;
     public string SearchDescription { get; set; } = string.Empty;
     public string SearchDescriptionUA { get; set; } = string.Empty;
-    public string SearchSize { get; set; } = string.Empty;
 
     // Product details
     public string PackingStandard { get; set; } = string.Empty;

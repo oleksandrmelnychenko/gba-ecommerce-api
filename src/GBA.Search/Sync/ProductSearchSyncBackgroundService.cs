@@ -63,6 +63,8 @@ public sealed class ProductSearchSyncBackgroundService : BackgroundService {
         // Give the host time to finish starting before the first (possibly heavy) sync.
         if (!await DelayAsync(TimeSpan.FromSeconds(10), stoppingToken)) return;
 
+        await RemoveLegacyStateAsync(stoppingToken);
+
         TimeSpan interval = TimeSpan.FromSeconds(Math.Max(5, _settings.IncrementalIntervalSeconds));
         _log.LogInformation(
             "Product search sync started: incremental every {Interval}s, full rebuild at {Hour}:00 UTC",
@@ -81,6 +83,17 @@ public sealed class ProductSearchSyncBackgroundService : BackgroundService {
             }
 
             if (!await DelayAsync(interval, stoppingToken)) break;
+        }
+    }
+
+    internal async Task RemoveLegacyStateAsync(CancellationToken ct) {
+        try {
+            using IServiceScope scope = _scopeFactory.CreateScope();
+            await scope.ServiceProvider.GetRequiredService<ISearchSyncStateStore>().DeleteLegacyDocumentsAsync(ct);
+        } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
+            throw;
+        } catch (Exception exception) {
+            _log.LogWarning(exception, "Legacy search sync state documents could not be removed");
         }
     }
 

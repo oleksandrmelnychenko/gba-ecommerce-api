@@ -13,7 +13,6 @@ using GBA.Services.Services.Products;
 using GBA.Services.Services.Products.Contracts;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.AspNetCore.OutputCaching;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -113,7 +112,6 @@ public sealed class SearchEndpointContractTests {
     private static ElasticsearchController CreateElasticsearchController(IElasticsearchProductSearchService search) {
         IElasticsearchIndexService index = Mock.Of<IElasticsearchIndexService>();
         return WithHttpContext(new ElasticsearchController(
-            index,
             Mock.Of<IElasticsearchSyncService>(),
             search,
             new SearchSyncHealthProbe(
@@ -121,7 +119,6 @@ public sealed class SearchEndpointContractTests {
                 Mock.Of<ISearchSyncStateStore>(),
                 Options.Create(new SyncSettings()),
                 NullLogger<SearchSyncHealthProbe>.Instance),
-            Mock.Of<IOutputCacheStore>(),
             new ResponseFactory()));
     }
 

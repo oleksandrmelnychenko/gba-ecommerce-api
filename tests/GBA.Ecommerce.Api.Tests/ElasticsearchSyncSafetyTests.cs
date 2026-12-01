@@ -96,7 +96,7 @@ public sealed partial class ElasticsearchSyncSafetyTests {
             await worker.StopAsync(CancellationToken.None);
         }
 
-        Assert.Equal(expectedErrors + 1, iterations);
+        Assert.Equal(expectedErrors + 2, iterations);
         Assert.Equal(expectedErrors, logger.Count(LogLevel.Error));
         var failures = logger.Entries.Where(entry => entry.Exception != null).ToList();
         Assert.Equal(failedReads, failures.Count);
@@ -1165,11 +1165,9 @@ public sealed partial class ElasticsearchSyncSafetyTests {
         IElasticsearchIndexService indexService,
         IElasticsearchSyncService syncService,
         SearchSyncHealthProbe probe) => new(
-        indexService,
         syncService,
         Mock.Of<IElasticsearchProductSearchService>(),
         probe,
-        Mock.Of<IOutputCacheStore>(),
         new ResponseFactory());
 
     private sealed class TestProductSyncRepository : IProductSyncRepository {
@@ -1312,6 +1310,14 @@ public sealed partial class ElasticsearchSyncSafetyTests {
             return Task.CompletedTask;
         }
 
+        public int LegacyCleanups { get; private set; }
+        public Exception? LegacyCleanupError { get; set; }
+
+        public Task DeleteLegacyDocumentsAsync(CancellationToken ct = default) {
+            LegacyCleanups++;
+            return LegacyCleanupError is null ? Task.CompletedTask : Task.FromException(LegacyCleanupError);
+        }
+
         public Task<DateTime> GetWatermarkAsync(CancellationToken ct = default) {
             WatermarkReads++;
             return Task.FromResult(Watermark);
@@ -1384,12 +1390,6 @@ public sealed partial class ElasticsearchSyncSafetyTests {
             IdScanCalls++;
             return Task.FromResult(IndexedIds.ToList());
         }
-
-        public Task<bool> CreateIndexAsync(CancellationToken ct = default) =>
-            Task.FromResult(true);
-
-        public Task<bool> DeleteIndexAsync(CancellationToken ct = default) =>
-            Task.FromResult(true);
 
         public Task<bool> IndexExistsAsync(CancellationToken ct = default) =>
             Task.FromResult(IndexExists);
@@ -1537,6 +1537,14 @@ public sealed partial class ElasticsearchSyncSafetyTests {
                 Writes++;
                 return new HttpResponseMessage(HttpStatusCode.OK);
             }
+            if (request.Method == HttpMethod.Delete) {
+                Assert.Contains(request.RequestUri.AbsolutePath, new[] {
+                    "/products_sync_state/_doc/generation-control",
+                    "/products_sync_state/_doc/_probe"
+                });
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            }
+
             Assert.StartsWith("/products_sync_state/_doc/marker-", request.RequestUri.AbsolutePath);
             return new HttpResponseMessage(request.Method == HttpMethod.Get ? HttpStatusCode.NotFound : HttpStatusCode.OK);
         }

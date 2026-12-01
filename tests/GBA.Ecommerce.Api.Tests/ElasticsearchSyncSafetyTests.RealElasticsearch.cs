@@ -111,6 +111,26 @@ public sealed partial class ElasticsearchSyncSafetyTests {
         Assert.Empty((await search.SearchAsync("насос")).ProductIds);
     }
 
+    [ElasticsearchFact]
+    public async Task RealElasticsearch_LegacyStateDocuments_AreRemovedAndTheWatermarkStays() {
+        await using RealElasticsearch elasticsearch = new();
+        string stateIndex = elasticsearch.Alias + "_sync_state";
+        DateTime watermark = new(2026, 12, 1, 3, 7, 0, DateTimeKind.Utc);
+        await elasticsearch.State.SetWatermarkAsync(watermark);
+        foreach (string id in new[] { "generation-control", "_probe" }) {
+            (await elasticsearch.Http.PutAsync(
+                $"{stateIndex}/_doc/{id}",
+                new StringContent("{\"activeIndex\":\"gone\"}", System.Text.Encoding.UTF8, "application/json"))).EnsureSuccessStatusCode();
+        }
+
+        await elasticsearch.State.DeleteLegacyDocumentsAsync();
+        await elasticsearch.State.DeleteLegacyDocumentsAsync();
+
+        Assert.Equal(System.Net.HttpStatusCode.NotFound, (await elasticsearch.Http.GetAsync($"{stateIndex}/_doc/generation-control")).StatusCode);
+        Assert.Equal(System.Net.HttpStatusCode.NotFound, (await elasticsearch.Http.GetAsync($"{stateIndex}/_doc/_probe")).StatusCode);
+        Assert.Equal(watermark, await elasticsearch.State.GetWatermarkAsync());
+    }
+
     private sealed class RealElasticsearch : IAsyncDisposable {
         private readonly HttpClient _http = new() {
             BaseAddress = new Uri(Environment.GetEnvironmentVariable(ElasticsearchFactAttribute.UrlVariable)!.TrimEnd('/') + "/")
