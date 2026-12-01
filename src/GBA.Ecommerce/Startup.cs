@@ -572,6 +572,7 @@ public class Startup {
                         checks = report.Entries.Select(e => new {
                             name = e.Key,
                             status = e.Value.Status.ToString(),
+                            description = e.Value.Description,
                             duration = e.Value.Duration.TotalMilliseconds
                         })
                     });

@@ -53,6 +53,10 @@ public interface IProductSyncRepository {
 public sealed class ProductSyncRepository(Func<IDbConnection> connectionFactory)
     : IProductSyncRepository {
     internal const int SqlParameterBatchSize = 2000;
+    internal const string MissingRetailConfigurationSignature = "missing";
+
+    internal static string ToRetailConfigurationSignature(string? signature) =>
+        string.IsNullOrEmpty(signature) ? MissingRetailConfigurationSignature : signature;
     internal const string DirectChangedProductIdsSql = @"
 SELECT live.ID
 FROM (
@@ -123,13 +127,13 @@ BasePricingHierarchy AS (
     INNER JOIN BasePricingHierarchy bph ON pr.ID = bph.BasePricingID
     WHERE pr.Deleted = 0
 )
-SELECT CONVERT(varchar(64), HASHBYTES('SHA2_256', CONCAT(
+SELECT CASE WHEN EXISTS (SELECT 1 FROM RetailConfiguration) THEN CONVERT(varchar(64), HASHBYTES('SHA2_256', CONCAT(
     (SELECT CONCAT(rc.StorageId, '|', rc.AgreementNetUid, '|', rc.PricingId, '|', rc.WithVat, '|', rc.CurrencyCode, '|', rc.StorageLocale, '|', rc.StorageForDefective, '|', rc.StorageForVatProducts) FROM RetailConfiguration rc),
     '#',
     (SELECT STRING_AGG(CONCAT(pr.ID, ':', pr.BasePricingID, ':', CONVERT(varchar(64), pr.CalculatedExtraCharge)), ',') WITHIN GROUP (ORDER BY pr.ID)
      FROM (SELECT DISTINCT CurrentPricingId FROM BasePricingHierarchy) h
      INNER JOIN Pricing pr ON pr.ID = h.CurrentPricingId)
-)), 2)";
+)), 2) END";
 
     internal const string GlobalRetailDependencyProductIdsSql = @"
 SELECT ppg.ProductID
@@ -176,7 +180,7 @@ WHERE d.database_id = DB_ID()";
         using IDbConnection connection = connectionFactory();
         connection.Open();
         string? signature = await connection.ExecuteScalarAsync<string>(RetailConfigurationSignatureSql, commandTimeout: 30);
-        return signature ?? string.Empty;
+        return ToRetailConfigurationSignature(signature);
     }
 
     public async Task<string> GetSourceFingerprintAsync(CancellationToken ct = default) {
@@ -275,6 +279,7 @@ SELECT
     p.IsForWeb,
     p.IsForSale,
     p.IsForZeroSale,
+    CAST(CASE WHEN rc.StorageId IS NULL THEN 0 ELSE 1 END AS bit) AS HasRetailConfiguration,
     ISNULL(ps.ID, 0) AS SlugId,
     ISNULL(ps.NetUID, '00000000-0000-0000-0000-000000000000') AS SlugNetUid,
     ISNULL(ps.Url, '') AS SlugUrl,
@@ -425,6 +430,7 @@ SELECT
     ISNULL((SELECT TOP (1) CASE WHEN pa.Amount > 0 THEN pa.Amount ELSE 0 END FROM ProductAvailability pa INNER JOIN Storage s ON s.ID = pa.StorageID WHERE pa.ProductID = p.ID AND pa.StorageID = rc.StorageId AND pa.Deleted = 0 AND s.ForDefective = 0 AND s.ForEcommerce = 1 AND s.Locale = 'pl' AND s.ForVatProducts = 1 ORDER BY pa.ID), 0) AS AvailableQtyPlVat,
     ISNULL((SELECT SUM(pa.Amount) FROM ProductAvailability pa INNER JOIN Storage s ON s.ID = pa.StorageID WHERE pa.ProductID = p.ID AND pa.Deleted = 0 AND s.ForDefective = 0), 0) AS AvailableQty,
     p.IsForWeb, p.IsForSale, p.IsForZeroSale,
+    CAST(CASE WHEN rc.StorageId IS NULL THEN 0 ELSE 1 END AS bit) AS HasRetailConfiguration,
     ISNULL(ps.ID, 0) AS SlugId, ISNULL(ps.NetUID, '00000000-0000-0000-0000-000000000000') AS SlugNetUid,
     ISNULL(ps.Url, '') AS SlugUrl, ISNULL(ps.Locale, '') AS SlugLocale,
     ISNULL(ROUND(
@@ -582,6 +588,7 @@ SELECT
     ISNULL((SELECT TOP (1) CASE WHEN pa.Amount > 0 THEN pa.Amount ELSE 0 END FROM ProductAvailability pa INNER JOIN Storage s ON s.ID = pa.StorageID WHERE pa.ProductID = p.ID AND pa.StorageID = rc.StorageId AND pa.Deleted = 0 AND s.ForDefective = 0 AND s.ForEcommerce = 1 AND s.Locale = 'pl' AND s.ForVatProducts = 1 ORDER BY pa.ID), 0) AS AvailableQtyPlVat,
     ISNULL((SELECT SUM(pa.Amount) FROM ProductAvailability pa INNER JOIN Storage s ON s.ID = pa.StorageID WHERE pa.ProductID = p.ID AND pa.Deleted = 0 AND s.ForDefective = 0), 0) AS AvailableQty,
     p.IsForWeb, p.IsForSale, p.IsForZeroSale,
+    CAST(CASE WHEN rc.StorageId IS NULL THEN 0 ELSE 1 END AS bit) AS HasRetailConfiguration,
     ISNULL(ps.ID, 0) AS SlugId, ISNULL(ps.NetUID, '00000000-0000-0000-0000-000000000000') AS SlugNetUid,
     ISNULL(ps.Url, '') AS SlugUrl, ISNULL(ps.Locale, '') AS SlugLocale,
     ISNULL(ROUND(
@@ -747,6 +754,7 @@ public sealed class ProductSyncData {
     public bool IsForWeb { get; set; }
     public bool IsForSale { get; set; }
     public bool IsForZeroSale { get; set; }
+    public bool HasRetailConfiguration { get; set; }
 
     // Slug
     public long SlugId { get; set; }

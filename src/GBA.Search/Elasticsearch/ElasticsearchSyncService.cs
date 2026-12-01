@@ -43,6 +43,7 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
     private static readonly SemaphoreSlim _gate = new(1, 1);
     private static readonly TimeSpan ForcedRebuildRetryDelay = TimeSpan.FromMinutes(30);
     private static long _forcedRebuildRetryAfterTicks;
+    private static readonly LogThrottle MissingRetailConfigurationAlert = new(TimeSpan.FromMinutes(30));
 
     private static readonly JsonSerializerOptions JsonOptions = new() {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase
@@ -161,7 +162,7 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
             _log.LogInformation("Starting Elasticsearch full rebuild (alias-swap)");
 
             string sourceFingerprint = await ReadSourceFingerprintAsync(ct);
-            string retailSignature = await _repository.GetRetailConfigurationSignatureAsync();
+            string retailSignature = await ReadRetailConfigurationSignatureAsync();
 
             // Build into a brand-new index; the live alias keeps serving the current one
             // until we atomically swap at the end -> zero search downtime during rebuild.
@@ -286,8 +287,26 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
         }
     }
 
-    internal static void ResetForcedRebuildBackoff() =>
+    internal static void ResetForcedRebuildBackoff() {
         Interlocked.Exchange(ref _forcedRebuildRetryAfterTicks, 0);
+        MissingRetailConfigurationAlert.Reset();
+    }
+
+    private async Task<string> ReadRetailConfigurationSignatureAsync() {
+        string signature = await _repository.GetRetailConfigurationSignatureAsync();
+        if (!string.Equals(signature, ProductSyncRepository.MissingRetailConfigurationSignature, StringComparison.Ordinal)) {
+            MissingRetailConfigurationAlert.Reset();
+            return signature;
+        }
+
+        if (MissingRetailConfigurationAlert.ShouldLog(DateTime.UtcNow)) {
+            _log.LogError(
+                "Retail configuration is missing: no ecommerce storage resolves to an active agreement of a retail client. "
+                + "Search availability falls back to total sellable stock and regional quantities are indexed as 0 until it is restored");
+        }
+
+        return signature;
+    }
 
     private Task<string> ReadSourceFingerprintAsync(CancellationToken ct) =>
         _timeoutRetry.ExecuteAsync(
@@ -349,7 +368,7 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
 
             // Lightweight change detection (ids only), then reuse the fast by-ids reindex
             // path — avoids the heavy "all fields for all changed products" projection.
-            string retailSignature = await _repository.GetRetailConfigurationSignatureAsync();
+            string retailSignature = await ReadRetailConfigurationSignatureAsync();
             string? indexedRetailSignature = await _state.GetMarkerAsync(SearchSyncMarkers.RetailConfiguration, ct);
             bool retailConfigurationChanged = indexedRetailSignature is not null
                                               && !string.Equals(indexedRetailSignature, retailSignature, StringComparison.Ordinal);
@@ -589,10 +608,12 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
             HasImage = data.HasImage,
             Image = data.Image ?? "",
             MeasureUnitId = data.MeasureUnitId,
-            Available = data.AvailableQtyUk > 0 ||
-                        data.AvailableQtyUkVat > 0 ||
-                        data.AvailableQtyPl > 0 ||
-                        data.AvailableQtyPlVat > 0,
+            Available = data.HasRetailConfiguration
+                ? data.AvailableQtyUk > 0 ||
+                  data.AvailableQtyUkVat > 0 ||
+                  data.AvailableQtyPl > 0 ||
+                  data.AvailableQtyPlVat > 0
+                : data.AvailableQty > 0,
             AvailableQtyUk = data.AvailableQtyUk + data.AvailableQtyUkVat,
             AvailableQtyUkVat = data.AvailableQtyUkVat,
             AvailableQtyPl = data.AvailableQtyPl + data.AvailableQtyPlVat,

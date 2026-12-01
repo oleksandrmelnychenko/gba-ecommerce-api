@@ -45,7 +45,9 @@ public sealed class ElasticsearchController(
             lastSyncUtc = snapshot.LastSyncUtc,
             lagSeconds = snapshot.LagSeconds,
             stale = snapshot.Stale,
-            error = snapshot.Error
+            error = snapshot.Error,
+            retailConfigurationMissing = snapshot.RetailConfigurationMissing,
+            warning = snapshot.Warning
         };
         return snapshot.Ready
             ? Ok(SuccessResponseBody(body))

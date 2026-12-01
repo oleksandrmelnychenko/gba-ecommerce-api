@@ -22,7 +22,7 @@ using Moq;
 
 namespace GBA.Ecommerce.Api.Tests;
 
-public sealed class ElasticsearchSyncSafetyTests {
+public sealed partial class ElasticsearchSyncSafetyTests {
     public ElasticsearchSyncSafetyTests() {
         ElasticsearchSyncService.ResetForcedRebuildBackoff();
     }
@@ -1377,6 +1377,7 @@ public sealed class ElasticsearchSyncSafetyTests {
 
     private sealed class CollectingLogger<T> : ILogger<T> {
         public List<(LogLevel Level, Exception? Exception)> Entries { get; } = [];
+        public List<(LogLevel Level, string Message)> Messages { get; } = [];
 
         public IDisposable? BeginScope<TState>(TState state)
             where TState : notnull => NullScope.Instance;
@@ -1390,6 +1391,7 @@ public sealed class ElasticsearchSyncSafetyTests {
             Exception? exception,
             Func<TState, Exception?, string> formatter) {
             Entries.Add((logLevel, exception));
+            Messages.Add((logLevel, formatter(state, exception)));
         }
 
         public int Count(LogLevel level) =>
