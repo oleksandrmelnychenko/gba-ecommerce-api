@@ -8,12 +8,16 @@ using GBA.Domain.Entities.Clients;
 using GBA.Domain.Entities.Products;
 using GBA.Domain.Entities.Sales;
 using GBA.Domain.EntityHelpers.ClientShoppingCartModels;
+using GBA.Domain.EntityHelpers.ProductAvailabilityModels;
 using GBA.Domain.Repositories.Clients.Contracts;
+using Microsoft.Data.SqlClient;
 
 namespace GBA.Domain.Repositories.Clients;
 
 public sealed class ShoppingCartStockRepository : IShoppingCartStockRepository {
     public const int LockTimeoutMilliseconds = 15000;
+
+    public const int StockLockTimeoutMilliseconds = 5000;
 
     internal const string LockCartScopeSql = """
         DECLARE @Result int;
@@ -33,11 +37,13 @@ public sealed class ShoppingCartStockRepository : IShoppingCartStockRepository {
           AND [IsOffer] = 0;
         """;
 
-    internal const string LockProductStockSql = """
+    public static readonly string LockProductStockSql = $"""
+        SET LOCK_TIMEOUT {StockLockTimeoutMilliseconds};
         SELECT [ID], [Amount]
         FROM [dbo].[ProductAvailability] WITH (UPDLOCK, ROWLOCK, FORCESEEK)
         WHERE [ProductID] = @ProductId
           AND [Deleted] = 0;
+        SET LOCK_TIMEOUT -1;
         """;
 
     internal const string CartItemsSql = """
@@ -250,9 +256,17 @@ public sealed class ShoppingCartStockRepository : IShoppingCartStockRepository {
         return _connection.QuerySingleOrDefault<long?>(LockCartSql, new { Id = clientShoppingCartId }) == clientShoppingCartId;
     }
 
+    public static void LockProductStock(IDbConnection connection, IEnumerable<long> productIds) {
+        try {
+            foreach (long productId in productIds.Where(id => id > 0).Distinct().OrderBy(id => id))
+                connection.Query(LockProductStockSql, new { ProductId = productId }).AsList();
+        } catch (SqlException exception) when (exception.Number is 1222 or -2) {
+            throw new ProductStockBusyException(exception.Number);
+        }
+    }
+
     public void LockProductStock(IEnumerable<long> productIds) {
-        foreach (long productId in productIds.Where(id => id > 0).Distinct().OrderBy(id => id))
-            _connection.Query(LockProductStockSql, new { ProductId = productId }).AsList();
+        LockProductStock(_connection, productIds);
     }
 
     public List<OrderItem> GetCartItems(long clientShoppingCartId) {

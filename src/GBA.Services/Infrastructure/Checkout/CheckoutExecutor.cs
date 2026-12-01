@@ -87,6 +87,13 @@ public sealed class CheckoutExecutor : ICheckoutExecutor {
                     exception.Message);
                 createdSale = null;
                 CheckoutRetry.Wait(CheckoutRetry.Backoff(attempt));
+            } catch (ProductStockBusyException exception) {
+                _logger.Warn(
+                    "Checkout {Operation} {OperationNetUid} was rolled back because the product stock stayed locked: {Message}",
+                    request.OperationName,
+                    request.OperationNetUid,
+                    exception.Message);
+                throw new CheckoutConflictException(CheckoutConflictException.StockBusyMessage);
             } catch (InsufficientProductAvailabilityException exception) {
                 throw new CheckoutConflictException(exception.Message, CheckoutFailureDetails.StockChanged);
             } catch (StockReservationMismatchException exception) {

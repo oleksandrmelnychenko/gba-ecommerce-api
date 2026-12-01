@@ -445,19 +445,47 @@ public sealed class ClientShoppingCartService : IClientShoppingCartService {
                 .GetExpiredCartIds(today, utcNow);
 
         int releasedReservations = 0;
+        int releasedCarts = 0;
+        int leftCarts = 0;
 
-        foreach (long cartId in expiredCartIds) {
+        for (int index = 0; index < expiredCartIds.Count; index++) {
+            long cartId = expiredCartIds[index];
+
             try {
-                releasedReservations += RunCartWrite((connection, effects) =>
+                ExpiredCartRelease release = RunCartWrite((connection, effects) =>
                     ReleaseExpiredCart(connection, effects, cartId, today, utcNow), "cart-expiry");
-            } catch (CheckoutConflictException) {
+
+                if (!release.Released) continue;
+
+                releasedCarts++;
+                releasedReservations += release.Reservations;
+            } catch (CheckoutConflictException exception) {
+                leftCarts++;
+                _logger.Warn(
+                    "Expired-cart cleanup left cart {CartId} for the next run: {Reason}",
+                    cartId,
+                    exception.Message);
+
+                if (exception.Code != CheckoutFailureDetails.ConcurrencyConflict) continue;
+
+                leftCarts += expiredCartIds.Count - index - 1;
+                break;
             }
         }
+
+        _logger.Info(
+            "Expired-cart cleanup released {ReleasedCarts} of {ExpiredCarts} expired carts and returned {Reservations} reservations to stock; {LeftCarts} left for the next run",
+            releasedCarts,
+            expiredCartIds.Count,
+            releasedReservations,
+            leftCarts);
 
         return Task.FromResult(releasedReservations);
     }
 
-    private int ReleaseExpiredCart(
+    private readonly record struct ExpiredCartRelease(bool Released, int Reservations);
+
+    private ExpiredCartRelease ReleaseExpiredCart(
         IDbConnection connection,
         CartWriteEffects effects,
         long cartId,
@@ -465,7 +493,7 @@ public sealed class ClientShoppingCartService : IClientShoppingCartService {
         DateTime utcNow) {
         IShoppingCartStockRepository stock = _clientRepositoriesFactory.NewShoppingCartStockRepository(connection);
 
-        if (!stock.TryLockCart(cartId) || !stock.IsExpired(cartId, today, utcNow)) return 0;
+        if (!stock.TryLockCart(cartId) || !stock.IsExpired(cartId, today, utcNow)) return default;
 
         List<OrderItem> items = stock.GetCartItems(cartId);
         stock.LockProductStock(items.Select(item => item.ProductId));
@@ -484,7 +512,7 @@ public sealed class ClientShoppingCartService : IClientShoppingCartService {
 
         stock.RemoveIfEmpty(cartId);
 
-        return releasedReservations;
+        return new ExpiredCartRelease(true, releasedReservations);
     }
 
     public Task<Tuple<bool, string>> VerifyProductAvailability(OrderItem orderItem) {
@@ -594,8 +622,20 @@ public sealed class ClientShoppingCartService : IClientShoppingCartService {
                     exception.Message);
                 CheckoutRetry.Wait(CheckoutRetry.Backoff(attempt));
                 continue;
+            } catch (ProductStockBusyException exception) {
+                _logger.Warn(
+                    "Shopping cart write {Source} was rolled back because the product stock stayed locked: {Message}",
+                    source,
+                    exception.Message);
+                throw new CheckoutConflictException(CheckoutConflictException.StockBusyMessage);
             } catch (InsufficientProductAvailabilityException exception) {
                 throw new CheckoutConflictException(exception.Message);
+            } catch (StockReservationMismatchException exception) {
+                _logger.Warn(
+                    exception,
+                    "Shopping cart write {Source} was rolled back because its reservations did not reconcile.",
+                    source);
+                throw new CheckoutConflictException(CheckoutConflictException.CartReservationConflictMessage);
             }
 
             foreach (long productId in effects.ReindexProductIds) _reindexSignal.Request(productId);

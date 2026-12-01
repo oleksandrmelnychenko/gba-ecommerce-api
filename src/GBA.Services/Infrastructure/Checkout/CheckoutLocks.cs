@@ -5,6 +5,7 @@ using System.Linq;
 using Dapper;
 using GBA.Domain.Entities.Clients;
 using GBA.Domain.Entities.Sales;
+using GBA.Domain.Repositories.Clients;
 
 namespace GBA.Services.Infrastructure.Checkout;
 
@@ -16,12 +17,7 @@ public static class CheckoutLocks {
           AND [Deleted] = 0;
         """;
 
-    internal const string LockProductStockSql = """
-        SELECT [ID], [Amount]
-        FROM [dbo].[ProductAvailability] WITH (UPDLOCK, ROWLOCK, FORCESEEK)
-        WHERE [ProductID] = @ProductId
-          AND [Deleted] = 0;
-        """;
+    internal static readonly string LockProductStockSql = ShoppingCartStockRepository.LockProductStockSql;
 
     internal const string ClaimCartItemSql = """
         UPDATE [dbo].[OrderItem]
@@ -68,8 +64,7 @@ public static class CheckoutLocks {
 
         CheckoutTransaction.RequireAmbient();
 
-        foreach (long productId in productIds.Where(id => id > 0).Distinct().OrderBy(id => id))
-            connection.Query(LockProductStockSql, new { ProductId = productId }).AsList();
+        ShoppingCartStockRepository.LockProductStock(connection, productIds);
     }
 
     public static void ClaimCartItem(

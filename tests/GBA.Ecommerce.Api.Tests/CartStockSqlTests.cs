@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Text.Json;
@@ -436,6 +437,104 @@ public sealed class CartStockSqlTests(CheckoutSqlFixture fixture) {
     }
 
     [Fact]
+    public async Task A_cart_write_that_meets_locked_stock_is_refused_as_busy_within_seconds() {
+        if (!Ready(out CartScenario scenario)) return;
+
+        Shopper shopper = scenario.Shoppers[0];
+        await ClearCart(shopper);
+        SetFreeStock(scenario, 5);
+
+        using SqlConnection blocker = fixture.Open();
+        using SqlTransaction held = blocker.BeginTransaction();
+        blocker.Execute(HoldProductStockSql, new { scenario.ProductId }, held);
+        Stopwatch stopwatch = Stopwatch.StartNew();
+
+        CheckoutConflictException conflict = await Assert.ThrowsAsync<CheckoutConflictException>(() =>
+            NewCartService().Add(NewLine(scenario.ProductNetUid, 1), shopper.ClientNetUid, false));
+
+        stopwatch.Stop();
+        held.Rollback();
+        Assert.Equal(CheckoutFailureDetails.ConcurrencyConflict, conflict.Code);
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(15), $"waited {stopwatch.Elapsed}");
+        Assert.Equal(0d, QuantityInCarts(scenario, new List<Shopper> { shopper }));
+        Assert.Equal(5d, FreeStock(scenario));
+    }
+
+    [Fact]
+    public void A_checkout_that_meets_locked_stock_is_refused_as_a_retryable_conflict_within_seconds() {
+        if (!Ready(out CartScenario scenario)) return;
+
+        using SqlConnection blocker = fixture.Open();
+        using SqlTransaction held = blocker.BeginTransaction();
+        blocker.Execute(HoldProductStockSql, new { scenario.ProductId }, held);
+        CheckoutExecutor executor = new(fixture.ConnectionFactory, new SqlCheckoutLedger());
+        bool reachedSale = false;
+        Stopwatch stopwatch = Stopwatch.StartNew();
+
+        CheckoutConflictException conflict = Assert.Throws<CheckoutConflictException>(() =>
+            executor.Execute(CheckoutExecutorTests.NewRequest(), connection => {
+                CheckoutLocks.LockProductStock(connection, new[] { scenario.ProductId });
+                reachedSale = true;
+                return new Sale();
+            }));
+
+        stopwatch.Stop();
+        held.Rollback();
+        CheckoutFailureDetails details = CheckoutFailureDetails.From(conflict);
+        Assert.Equal(CheckoutFailureDetails.ConcurrencyConflict, details.Code);
+        Assert.True(details.Retryable);
+        Assert.False(details.OrderCreated);
+        Assert.False(reachedSale);
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(15), $"waited {stopwatch.Elapsed}");
+    }
+
+    [Fact]
+    public async Task Expired_cart_cleanup_names_a_cart_it_had_to_leave_and_reports_what_it_released() {
+        if (!Ready(out CartScenario scenario)) return;
+
+        Shopper shopper = scenario.Shoppers[0];
+        await ClearCart(shopper);
+        await NewCartService().ReleaseExpiredCartsAsync();
+        SetFreeStock(scenario, 5);
+        await NewCartService().Add(NewLine(scenario.ProductNetUid, 2), shopper.ClientNetUid, false);
+        AgeCart(shopper, itemAgeDays: 30);
+        long cartId = CartId(shopper);
+        using ServiceLogCapture log = ServiceLogCapture.For<ClientShoppingCartService>();
+
+        try {
+            using (SqlConnection blocker = fixture.Open())
+            using (SqlTransaction held = blocker.BeginTransaction()) {
+                blocker.Execute(HoldProductStockSql, new { scenario.ProductId }, held);
+                Stopwatch stopwatch = Stopwatch.StartNew();
+
+                int releasedWhileBusy = await NewCartService().ReleaseExpiredCartsAsync();
+
+                stopwatch.Stop();
+                held.Rollback();
+                Assert.Equal(0, releasedWhileBusy);
+                Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(15), $"waited {stopwatch.Elapsed}");
+            }
+
+            Assert.False(CartDeleted(cartId));
+            Assert.Equal(2d, ReservedInCart(cartId));
+            Assert.Contains(log.Lines, line =>
+                line.StartsWith("Warn|", StringComparison.Ordinal) &&
+                line.Contains($"cart {cartId} ", StringComparison.Ordinal));
+
+            int released = await NewCartService().ReleaseExpiredCartsAsync();
+
+            Assert.True(released >= 1, $"released {released}");
+            Assert.True(CartDeleted(cartId));
+            Assert.Equal(5d, FreeStock(scenario));
+            Assert.Contains(log.Lines, line =>
+                line.StartsWith("Info|", StringComparison.Ordinal) &&
+                line.Contains("released 1 of 1 expired carts", StringComparison.Ordinal));
+        } finally {
+            await ClearCart(shopper);
+        }
+    }
+
+    [Fact]
     public async Task The_profile_card_of_a_real_client_keeps_its_agreement_and_loses_erp_only_data() {
         if (!Ready(out CartScenario scenario)) return;
 
@@ -488,6 +587,9 @@ public sealed class CartStockSqlTests(CheckoutSqlFixture fixture) {
         Product stocked = await NewProductService().GetByNetId(scenario.ProductNetUid, shopper.ClientNetUid, false);
         Assert.Equal(10d, stocked.AvailableQtyUk);
     }
+
+    private const string HoldProductStockSql =
+        "SELECT [ID] FROM [dbo].[ProductAvailability] WITH (UPDLOCK, ROWLOCK) WHERE [ProductID] = @ProductId AND [Deleted] = 0;";
 
     private bool Ready(out CartScenario scenario) {
         scenario = null!;

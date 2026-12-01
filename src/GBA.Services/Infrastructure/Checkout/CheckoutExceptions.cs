@@ -15,6 +15,12 @@ public sealed class CheckoutConflictException : Exception {
     public const string OfferOutOfStockMessage =
         "None of the selected offer lines is in stock.";
 
+    public const string StockBusyMessage =
+        "The stock is being updated right now. Nothing was changed; retry shortly.";
+
+    public const string CartReservationConflictMessage =
+        "Не вдалося узгодити резерв товару. Кошик не змінено; оновіть його і повторіть.";
+
     public string Code { get; }
 
     public CheckoutConflictException(string message, string code = null) : base(message) {
@@ -23,6 +29,8 @@ public sealed class CheckoutConflictException : Exception {
             CartChangedMessage => CheckoutFailureDetails.CartChanged,
             CartStockChangedMessage => CheckoutFailureDetails.StockChanged,
             OfferOutOfStockMessage => CheckoutFailureDetails.StockChanged,
+            StockBusyMessage => CheckoutFailureDetails.ConcurrencyConflict,
+            CartReservationConflictMessage => CheckoutFailureDetails.ReservationConflict,
             CheckoutExecutor.ConcurrentChangeMessage => CheckoutFailureDetails.ConcurrencyConflict,
             _ => CheckoutFailureDetails.Conflict
         });

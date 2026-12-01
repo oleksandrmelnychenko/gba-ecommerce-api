@@ -21,7 +21,7 @@ public sealed class CartConflictFilterAttribute : ExceptionFilterAttribute {
         if (context.Exception is not CheckoutConflictException conflict) return;
 
         context.Result = new ConflictObjectResult(new ErrorResponse {
-            Body = null,
+            Body = CheckoutFailureDetails.From(conflict),
             Message = conflict.Message,
             StatusCode = HttpStatusCode.Conflict
         });
