@@ -115,6 +115,13 @@ public sealed class ProductService : IProductService {
         sellable = NormalizeSellableQuantity(sellable);
         product.AvailableQtyUk = sellable;
         product.AvailableQtyUkVAT = sellable;
+
+        product.ProductAvailabilities?.Clear();
+        foreach (ProductAnalogue analogue in product.AnalogueProducts ?? [])
+            analogue.AnalogueProduct?.ProductAvailabilities?.Clear();
+        foreach (ProductSet component in product.ComponentProducts ?? [])
+            component.ComponentProduct?.ProductAvailabilities?.Clear();
+
         return Task.FromResult(product);
     }
 

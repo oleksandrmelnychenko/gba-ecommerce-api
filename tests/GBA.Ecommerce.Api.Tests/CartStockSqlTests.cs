@@ -435,6 +435,60 @@ public sealed class CartStockSqlTests(CheckoutSqlFixture fixture) {
         }
     }
 
+    [Fact]
+    public async Task The_profile_card_of_a_real_client_keeps_its_agreement_and_loses_erp_only_data() {
+        if (!Ready(out CartScenario scenario)) return;
+
+        Shopper shopper = scenario.Shoppers[7];
+        (string? comment, string? manager) = ClientNotes(shopper);
+        SetClientNotes(shopper, "W1-INTERNAL-COMMENT", "W1-INTERNAL-MANAGER");
+        try {
+            Client card = await NewClientService().GetByNetId(shopper.ClientNetUid);
+            string unprotected = ToJson(card);
+            Assert.Contains("W1-INTERNAL-COMMENT", unprotected, StringComparison.Ordinal);
+            Assert.Contains("\"ExtraCharge\"", unprotected, StringComparison.Ordinal);
+
+            string json = ToJson(ShopProfileView.Protect(card));
+
+            Assert.DoesNotContain("W1-INTERNAL-COMMENT", json, StringComparison.Ordinal);
+            Assert.DoesNotContain("W1-INTERNAL-MANAGER", json, StringComparison.Ordinal);
+            Assert.DoesNotContain("\"ExtraCharge\"", json, StringComparison.Ordinal);
+            Assert.DoesNotContain("\"Pricing\":{", json, StringComparison.Ordinal);
+            Assert.DoesNotContain("\"ProviderPricing\":{", json, StringComparison.Ordinal);
+            Assert.DoesNotContain("\"PromotionalPricing\":{", json, StringComparison.Ordinal);
+            Assert.DoesNotContain("\"MainManager\":{", json, StringComparison.Ordinal);
+            Assert.DoesNotContain("\"UserProfile\":{", json, StringComparison.Ordinal);
+            ClientAgreement clientAgreement = Assert.Single(card.ClientAgreements);
+            Assert.Equal(shopper.ClientAgreementId, clientAgreement.Id);
+            Assert.NotNull(clientAgreement.Agreement.Currency);
+            Assert.NotNull(clientAgreement.Agreement.Organization);
+        } finally {
+            SetClientNotes(shopper, comment, manager);
+        }
+    }
+
+    [Fact]
+    public async Task Signed_in_product_detail_of_a_real_product_carries_no_warehouse_rows() {
+        if (!Ready(out CartScenario scenario)) return;
+
+        Shopper shopper = scenario.Shoppers[7];
+        await ClearCart(shopper);
+        SetFreeStock(scenario, 10);
+        List<Guid> products = new() { scenario.ProductNetUid };
+        products.AddRange(ProductsWithStockedAnalogues(scenario, 3));
+
+        foreach (Guid productNetUid in products) {
+            Product detail = await NewProductService().GetByNetId(productNetUid, shopper.ClientNetUid, false);
+            string json = ToJson(detail);
+
+            Assert.DoesNotContain("\"Storage\":{", json, StringComparison.Ordinal);
+            Assert.DoesNotContain("\"ProductAvailabilities\":[{", json, StringComparison.Ordinal);
+        }
+
+        Product stocked = await NewProductService().GetByNetId(scenario.ProductNetUid, shopper.ClientNetUid, false);
+        Assert.Equal(10d, stocked.AvailableQtyUk);
+    }
+
     private bool Ready(out CartScenario scenario) {
         scenario = null!;
         if (!fixture.IsConfigured || !fixture.HasConcordSchema) return false;

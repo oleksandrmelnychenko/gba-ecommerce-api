@@ -199,6 +199,10 @@ public sealed class CatalogServiceRegressionTests {
         var product=new Product {Id=7,NetUid=productNetId,VendorCode="39999CNT",CurrentPrice=15.25m,CurrentWithVatPrice=18.30m,
             AvailableQtyUk=agreementVat?0:99,AvailableQtyUkVAT=agreementVat?99:0,AvailableQtyPl=13,AvailableQtyRoad=8};
         product.ProductAvailabilities.Add(availabilityRow);
+        var analogue=new Product {Id=8};analogue.ProductAvailabilities.Add(new ProductAvailability {Id=19,Amount=4});
+        product.AnalogueProducts.Add(new ProductAnalogue {AnalogueProduct=analogue});
+        var component=new Product {Id=9};component.ProductAvailabilities.Add(new ProductAvailability {Id=20,Amount=5});
+        product.ComponentProducts.Add(new ProductSet {ComponentProduct=component});
         fixture.SingleProductRepository.Setup(x=>x.GetProductByNetId(productNetId,agreement.NetUid,agreementVat,2,42)).Returns(product);
         fixture.SingleProductRepository.Setup(x=>x.GetNetIdBySlug("39999CNT")).Returns(productNetId);
         fixture.AvailabilityRepository.Setup(x=>x.GetEcommerceSellableQuantities(It.Is<IReadOnlyCollection<long>>(ids=>ids.SequenceEqual(new[]{7L})),null,42))
@@ -223,7 +227,8 @@ public sealed class CatalogServiceRegressionTests {
         Assert.Equal(7.25,detail.AvailableQtyUk);Assert.Equal(7.25,detail.AvailableQtyUkVAT);
         Assert.Equal(detail.AvailableQtyUk,card.AvailableQtyUk);Assert.Equal(detail.AvailableQtyUkVAT,card.AvailableQtyUkVAT);
         Assert.Equal(15.25m,detail.CurrentPrice);Assert.Equal(18.30m,detail.CurrentWithVatPrice);
-        Assert.Same(availabilityRow,Assert.Single(detail.ProductAvailabilities));Assert.Equal(99,availabilityRow.Amount);
+        Assert.Empty(detail.ProductAvailabilities);Assert.Equal(99,availabilityRow.Amount);
+        Assert.Empty(analogue.ProductAvailabilities);Assert.Empty(component.ProductAvailabilities);
         Assert.Equal(13,detail.AvailableQtyPl);Assert.Equal(8,detail.AvailableQtyRoad);
         var slug=await fixture.Service.GetProductBySlug("39999CNT",account,queryVat==1);
         Assert.Equal(card.AvailableQtyUk,slug.AvailableQtyUk);Assert.Equal(card.AvailableQtyUkVAT,slug.AvailableQtyUkVAT);
