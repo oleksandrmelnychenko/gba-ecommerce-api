@@ -245,7 +245,7 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
                     "refresh interval restore",
                     refreshSettingsBody);
 
-                await _indexService.ForceMergeAsync(newIndex, ct);
+                await ForceMergeBeforeSwapAsync(newIndex, ct);
 
                 // Make the new index searchable, then atomically swap the alias and prune old indices.
                 HttpResponseMessage refreshResponse = await _http.PostAsync($"{newIndex}/_refresh", null, ct);
@@ -296,6 +296,14 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
         } finally {
             SearchSyncActivity.MarkFinished();
             _gate.Release();
+        }
+    }
+
+    private async Task ForceMergeBeforeSwapAsync(string index, CancellationToken ct) {
+        try {
+            await _indexService.ForceMergeAsync(index, ct);
+        } catch (Exception exception) when (!ct.IsCancellationRequested) {
+            _log.LogWarning(exception, "Force merge of {Index} failed; swapping the alias without it", index);
         }
     }
 

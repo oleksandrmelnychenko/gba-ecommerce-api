@@ -1401,6 +1401,7 @@ public sealed partial class ElasticsearchSyncSafetyTests {
 
         public List<string> Events { get; } = [];
         public bool ForceMergeSucceeds { get; set; } = true;
+        public Exception? ForceMergeError { get; set; }
 
         public Task<string?> CreateVersionedIndexAsync(
             CancellationToken ct = default) {
@@ -1411,7 +1412,9 @@ public sealed partial class ElasticsearchSyncSafetyTests {
 
         public Task<bool> ForceMergeAsync(string index, CancellationToken ct = default) {
             Events.Add($"forcemerge:{index}");
-            return Task.FromResult(ForceMergeSucceeds);
+            return ForceMergeError is null
+                ? Task.FromResult(ForceMergeSucceeds)
+                : Task.FromException<bool>(ForceMergeError);
         }
 
         public Task<bool> SwapAliasAsync(

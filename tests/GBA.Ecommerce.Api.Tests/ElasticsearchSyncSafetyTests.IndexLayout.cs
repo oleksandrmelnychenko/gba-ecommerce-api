@@ -111,6 +111,32 @@ public sealed partial class ElasticsearchSyncSafetyTests {
     }
 
     [Fact]
+    public async Task FullRebuild_ForceMergeThatThrows_StillSwapsTheAliasAndKeepsTheNewIndex() {
+        TestElasticsearchIndexService index = new() {
+            ForceMergeError = new TaskCanceledException("The request timed out", new TimeoutException())
+        };
+        SuccessfulElasticsearchHandler handler = new();
+        CollectingLogger<ElasticsearchSyncService> logger = new();
+        ElasticsearchSyncService service = CreateSyncService(
+            new TestProductSyncRepository { AllProducts = [CreateProduct(1)] },
+            new TestSearchSyncStateStore(),
+            new TestSearchCacheInvalidator(),
+            logger,
+            maxRetries: 0,
+            handler,
+            index);
+
+        SyncResult result = await service.FullRebuildAsync();
+
+        Assert.True(result.Success, result.Error);
+        Assert.Equal(1, index.CreateCalls);
+        Assert.Contains("swap:products_test", index.Events);
+        Assert.DoesNotContain("DELETE /products_test", handler.Requests);
+        Assert.Equal(1, logger.Count(LogLevel.Warning));
+        Assert.Equal(0, logger.Count(LogLevel.Error));
+    }
+
+    [Fact]
     public async Task IncrementalSync_PoisonDocument_IsSkippedLoggedOnceAndTheRestIsIndexed() {
         List<ProductSyncData> products = [CreateProduct(42), CreateProduct(43), CreateProduct(44)];
         TestProductSyncRepository repository = new() {
