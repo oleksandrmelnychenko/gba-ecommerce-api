@@ -701,7 +701,8 @@ public sealed class ClientShoppingCartService : IClientShoppingCartService {
         long cartId = _clientRepositoriesFactory
             .NewClientShoppingCartRepository(connection)
             .Add(new ClientShoppingCart {
-                ValidUntil = DateTime.Now.Date.AddDays(client?.ClearCartAfterDays ?? 0),
+                ValidUntil = DateTime.Now.Date.AddDays(
+                    client?.ClearCartAfterDays > 0 ? client.ClearCartAfterDays : Client.DefaultClearCartAfterDays),
                 ClientAgreementId = clientAgreement.Id,
                 IsVatCart = isVatCart,
                 WorkplaceId = context.Workplace?.Id

@@ -160,4 +160,77 @@ public sealed class SignUpServiceTests {
             Times.Once);
         clientRepository.Verify(repository => repository.Remove(clientId), Times.Once);
     }
+
+    [Fact]
+    public async Task A_new_shop_client_is_stored_with_the_default_cart_lifetime() {
+        const long clientId = 43;
+        const string password = "StrongPassword!2026";
+        Guid regionNetId = Guid.NewGuid();
+        Client client = new() {
+            NetUid = Guid.NewGuid(),
+            EmailAddress = "cart-lifetime@example.com",
+            MobileNumber = "0990000002"
+        };
+        int storedCartLifetime = -1;
+
+        Mock<IDbConnection> connection = new();
+        Mock<IDbConnectionFactory> connectionFactory = new();
+        connectionFactory
+            .Setup(factory => factory.NewSqlConnection())
+            .Returns(connection.Object);
+
+        Mock<IClientRepository> clientRepository = new();
+        clientRepository
+            .Setup(repository => repository.Add(client))
+            .Callback<Client>(stored => storedCartLifetime = stored.ClearCartAfterDays)
+            .Returns(clientId);
+        clientRepository
+            .Setup(repository => repository.GetById(clientId))
+            .Returns(client);
+        Mock<IClientRepositoriesFactory> clientRepositoriesFactory = new();
+        clientRepositoriesFactory
+            .Setup(factory => factory.NewClientRepository(connection.Object))
+            .Returns(clientRepository.Object);
+        clientRepositoriesFactory
+            .Setup(factory => factory.NewClientInRoleRepository(connection.Object))
+            .Returns(Mock.Of<IClientInRoleRepository>());
+
+        Mock<IIdentityRepository> identityRepository = new();
+        identityRepository
+            .Setup(repository => repository.CreateUser(
+                It.IsAny<GBA.Domain.IdentityEntities.UserIdentity>(),
+                password,
+                false))
+            .ReturnsAsync(new IdentityResponse { Succeeded = false });
+        Mock<IIdentityRepositoriesFactory> identityRepositoriesFactory = new();
+        identityRepositoriesFactory
+            .Setup(factory => factory.NewIdentityRepository())
+            .Returns(identityRepository.Object);
+
+        Mock<IEcommerceRegionRepository> ecommerceRegionRepository = new();
+        ecommerceRegionRepository
+            .Setup(repository => repository.GetByNetId(regionNetId))
+            .Returns(new EcommerceRegion { IsLocalPayment = true });
+        Mock<IEcommerceAdminPanelRepositoriesFactory> ecommerceRepositoriesFactory = new();
+        ecommerceRepositoriesFactory
+            .Setup(factory => factory.NewEcommerceRegionRepository(connection.Object))
+            .Returns(ecommerceRegionRepository.Object);
+
+        Mock<IClientAgreementService> agreementService = new();
+        agreementService
+            .Setup(service => service.EnsureDefaultAgreementTemplateAvailable())
+            .Returns(Task.CompletedTask);
+
+        SignUpService service = new(
+            connectionFactory.Object,
+            identityRepositoriesFactory.Object,
+            clientRepositoriesFactory.Object,
+            Mock.Of<IRegionRepositoriesFactory>(),
+            ecommerceRepositoriesFactory.Object,
+            agreementService.Object);
+
+        await service.SignUp(client, password, regionNetId);
+
+        Assert.Equal(3, storedCartLifetime);
+    }
 }

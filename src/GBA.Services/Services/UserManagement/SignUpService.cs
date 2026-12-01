@@ -69,6 +69,7 @@ public sealed class SignUpService : ISignUpService {
             //client.IsTemporaryClient = true;
             client.IsFromECommerce = true;
             client.OrderExpireDays = 3;
+            client.ClearCartAfterDays = Client.DefaultClearCartAfterDays;
 
             client.Id = clientRepository.Add(client);
 

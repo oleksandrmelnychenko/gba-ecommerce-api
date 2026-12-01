@@ -403,6 +403,38 @@ public sealed class CartStockSqlTests(CheckoutSqlFixture fixture) {
         }
     }
 
+    [Fact]
+    public async Task A_cart_of_a_client_without_a_cart_lifetime_lives_and_expires_by_the_default_days() {
+        if (!Ready(out CartScenario scenario)) return;
+
+        Shopper shopper = scenario.Shoppers[6];
+        await ClearCart(shopper);
+        await NewCartService().ReleaseExpiredCartsAsync();
+        SetFreeStock(scenario, 10);
+        SetCartLifetime(shopper, 0);
+        try {
+            await NewCartService().Add(NewLine(scenario.ProductNetUid, 1), shopper.ClientNetUid, false);
+            Assert.Equal(DateTime.Now.Date.AddDays(3), CartValidUntil(shopper));
+
+            AgeCart(shopper, itemAgeDays: 10);
+            await NewCartService().Add(NewLine(scenario.ProductNetUid, 1), shopper.ClientNetUid, false);
+            Assert.Equal(DateTime.Now.Date.AddDays(3), CartValidUntil(shopper));
+
+            AgeCart(shopper, itemAgeDays: 2);
+            await NewCartService().ReleaseExpiredCartsAsync();
+            Assert.Equal(2d, QuantityInCarts(scenario, new List<Shopper> { shopper }));
+
+            AgeCart(shopper, itemAgeDays: 10);
+            await NewCartService().ReleaseExpiredCartsAsync();
+            Assert.Equal(0d, QuantityInCarts(scenario, new List<Shopper> { shopper }));
+            Assert.Equal(0d, ReservedInCarts(scenario, new List<Shopper> { shopper }));
+            Assert.Equal(10d, FreeStock(scenario));
+        } finally {
+            SetCartLifetime(shopper, 3);
+            await ClearCart(shopper);
+        }
+    }
+
     private bool Ready(out CartScenario scenario) {
         scenario = null!;
         if (!fixture.IsConfigured || !fixture.HasConcordSchema) return false;

@@ -146,6 +146,8 @@ public sealed class Client : EntityBase {
 
     public string RefId { get; set; }
 
+    public const int DefaultClearCartAfterDays = 3;
+
     public int ClearCartAfterDays { get; set; }
 
     public long? SourceAmgCode { get; set; }

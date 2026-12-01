@@ -4,6 +4,7 @@ using System.Data;
 using System.Globalization;
 using System.Linq;
 using Dapper;
+using GBA.Domain.Entities.Clients;
 using GBA.Domain.Entities.Products;
 using GBA.Domain.Entities.Sales;
 using GBA.Domain.EntityHelpers.ClientShoppingCartModels;
@@ -162,7 +163,7 @@ public sealed class ShoppingCartStockRepository : IShoppingCartStockRepository {
 
     internal const string ExtendCartSql = """
         UPDATE [Cart]
-        SET [Cart].[ValidUntil] = DATEADD(day, [CartClient].[ClearCartAfterDays], @Today),
+        SET [Cart].[ValidUntil] = DATEADD(day, CASE WHEN [CartClient].[ClearCartAfterDays] > 0 THEN [CartClient].[ClearCartAfterDays] ELSE @DefaultDays END, @Today),
             [Cart].[Updated] = GETUTCDATE()
         FROM [dbo].[ClientShoppingCart] AS [Cart]
         INNER JOIN [dbo].[ClientAgreement] AS [CartAgreement] ON [CartAgreement].[ID] = [Cart].[ClientAgreementID]
@@ -170,13 +171,12 @@ public sealed class ShoppingCartStockRepository : IShoppingCartStockRepository {
         WHERE [Cart].[ID] = @Id
           AND [Cart].[Deleted] = 0
           AND [Cart].[IsOffer] = 0
-          AND [Cart].[ValidUntil] < DATEADD(day, [CartClient].[ClearCartAfterDays], @Today);
+          AND [Cart].[ValidUntil] < DATEADD(day, CASE WHEN [CartClient].[ClearCartAfterDays] > 0 THEN [CartClient].[ClearCartAfterDays] ELSE @DefaultDays END, @Today);
         """;
 
     internal const string ExpiredCartPredicateSql = """
         [Cart].[Deleted] = 0
           AND [Cart].[IsOffer] = 0
-          AND [CartClient].[ClearCartAfterDays] > 0
           AND [Cart].[ValidUntil] < @Today
           AND NOT EXISTS (
               SELECT 1
@@ -184,7 +184,7 @@ public sealed class ShoppingCartStockRepository : IShoppingCartStockRepository {
               WHERE [RecentItem].[ClientShoppingCartID] = [Cart].[ID]
                 AND [RecentItem].[OrderID] IS NULL
                 AND [RecentItem].[Deleted] = 0
-                AND [RecentItem].[Updated] >= DATEADD(day, -[CartClient].[ClearCartAfterDays], @UtcNow))
+                AND [RecentItem].[Updated] >= DATEADD(day, -(CASE WHEN [CartClient].[ClearCartAfterDays] > 0 THEN [CartClient].[ClearCartAfterDays] ELSE @DefaultDays END), @UtcNow))
         """;
 
     internal const string ExpiredCartsSql = """
@@ -313,17 +313,21 @@ public sealed class ShoppingCartStockRepository : IShoppingCartStockRepository {
     }
 
     public void ExtendCart(long clientShoppingCartId, DateTime today) {
-        _connection.Execute(ExtendCartSql, new { Id = clientShoppingCartId, Today = today.Date });
+        _connection.Execute(
+            ExtendCartSql,
+            new { Id = clientShoppingCartId, Today = today.Date, DefaultDays = Client.DefaultClearCartAfterDays });
     }
 
     public List<long> GetExpiredCartIds(DateTime today, DateTime utcNow) {
-        return _connection.Query<long>(ExpiredCartsSql, new { Today = today.Date, UtcNow = utcNow }).ToList();
+        return _connection.Query<long>(
+            ExpiredCartsSql,
+            new { Today = today.Date, UtcNow = utcNow, DefaultDays = Client.DefaultClearCartAfterDays }).ToList();
     }
 
     public bool IsExpired(long clientShoppingCartId, DateTime today, DateTime utcNow) {
         return _connection.ExecuteScalar<int>(
             IsExpiredSql,
-            new { Id = clientShoppingCartId, Today = today.Date, UtcNow = utcNow }) == 1;
+            new { Id = clientShoppingCartId, Today = today.Date, UtcNow = utcNow, DefaultDays = Client.DefaultClearCartAfterDays }) == 1;
     }
 
     public bool RemoveIfEmpty(long clientShoppingCartId) {
