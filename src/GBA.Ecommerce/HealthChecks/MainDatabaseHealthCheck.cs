@@ -1,21 +1,35 @@
 using System;
+using System.Data;
+using System.Data.Common;
 using System.Threading;
 using System.Threading.Tasks;
-using Microsoft.Data.SqlClient;
+using GBA.Domain.DbConnectionFactory.Contracts;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 
 namespace GBA.Ecommerce.HealthChecks;
 
 internal sealed class MainDatabaseHealthCheck : IHealthCheck {
+    internal const string Name = "db-main";
+
     internal static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(5);
 
     private readonly Func<CancellationToken, Task> _probe;
 
-    internal MainDatabaseHealthCheck(string? connectionString)
-        : this(cancellationToken => OpenConnectionAsync(connectionString, cancellationToken)) { }
+    internal MainDatabaseHealthCheck(IDbConnectionFactory connectionFactory)
+        : this(cancellationToken => QueryAsync(connectionFactory, cancellationToken)) { }
 
     internal MainDatabaseHealthCheck(Func<CancellationToken, Task> probe) {
         _probe = probe ?? throw new ArgumentNullException(nameof(probe));
+    }
+
+    internal static HealthCheckRegistration Registration() {
+        return new HealthCheckRegistration(
+            Name,
+            provider => new MainDatabaseHealthCheck(provider.GetRequiredService<IDbConnectionFactory>()),
+            HealthStatus.Unhealthy,
+            Array.Empty<string>(),
+            ProbeTimeout);
     }
 
     public async Task<HealthCheckResult> CheckHealthAsync(
@@ -31,14 +45,18 @@ internal sealed class MainDatabaseHealthCheck : IHealthCheck {
         }
     }
 
-    private static async Task OpenConnectionAsync(
-        string? connectionString,
+    private static async Task QueryAsync(
+        IDbConnectionFactory connectionFactory,
         CancellationToken cancellationToken) {
-        SqlConnectionStringBuilder builder = new(connectionString) {
-            ConnectTimeout = (int)ProbeTimeout.TotalSeconds
-        };
+        using IDbConnection connection = connectionFactory.NewSqlConnection();
+        DbConnection database = (DbConnection)connection;
 
-        await using SqlConnection connection = new(builder.ConnectionString);
-        await connection.OpenAsync(cancellationToken);
+        await database.OpenAsync(cancellationToken);
+
+        await using DbCommand command = database.CreateCommand();
+        command.CommandText = "SELECT 1;";
+        command.CommandTimeout = (int)ProbeTimeout.TotalSeconds;
+
+        await command.ExecuteScalarAsync(cancellationToken);
     }
 }

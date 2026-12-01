@@ -187,18 +187,7 @@ public class Startup {
         services.AddEcommerceInternalHttpClient(Configuration);
         services.AddRequestDecompression();
         services.AddHealthChecks()
-            .Add(new HealthCheckRegistration(
-                "db-main",
-                new MainDatabaseHealthCheck(Configuration.GetConnectionString(
-#if DEBUG
-                    ConnectionStringNames.Local
-#else
-                    ConnectionStringNames.Remote
-#endif
-                )),
-                HealthStatus.Unhealthy,
-                Array.Empty<string>(),
-                MainDatabaseHealthCheck.ProbeTimeout))
+            .Add(MainDatabaseHealthCheck.Registration())
             .AddCheck<SearchIndexHealthCheck>(
                 "search-index",
                 HealthStatus.Unhealthy,
