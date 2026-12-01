@@ -9,6 +9,8 @@ public interface IAgreementRepository {
 
     void Update(Agreement agreement);
 
+    void UpdateIsSelected(Guid netId, bool isSelected);
+
     Agreement GetById(long id);
 
     Agreement GetByNetId(Guid netId);

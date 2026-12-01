@@ -66,8 +66,8 @@ public sealed class ClientAgreementServiceTests {
         Guid actorNetId = Guid.NewGuid();
         Guid rootClientNetId = Guid.NewGuid();
         Guid fenixAgreementNetId = Guid.NewGuid();
-        Agreement fenixAgreement = new() { IsSelected = false };
-        Agreement otherAgreement = new() { IsSelected = true };
+        Agreement fenixAgreement = new() { NetUid = Guid.NewGuid(), IsSelected = false };
+        Agreement otherAgreement = new() { NetUid = Guid.NewGuid(), IsSelected = true };
         Client rootClient = new() { NetUid = rootClientNetId };
         rootClient.ClientAgreements.Add(new ClientAgreement {
             NetUid = fenixAgreementNetId,
@@ -118,15 +118,21 @@ public sealed class ClientAgreementServiceTests {
             repository => repository.GetByNetId(actorNetId, true),
             Times.Never);
         agreementRepository.Verify(
+            repository => repository.UpdateIsSelected(fenixAgreement.NetUid, true),
+            Times.Once);
+        agreementRepository.Verify(
+            repository => repository.UpdateIsSelected(otherAgreement.NetUid, false),
+            Times.Once);
+        agreementRepository.Verify(
             repository => repository.Update(It.IsAny<Agreement>()),
-            Times.Exactly(2));
+            Times.Never);
     }
 
     [Fact]
     public async Task Direct_client_keeps_its_own_agreement_context() {
         Guid actorNetId = Guid.NewGuid();
         Guid agreementNetId = Guid.NewGuid();
-        Agreement agreement = new() { IsSelected = false };
+        Agreement agreement = new() { NetUid = Guid.NewGuid(), IsSelected = false };
         Client directClient = new() { NetUid = actorNetId };
         directClient.ClientAgreements.Add(new ClientAgreement {
             NetUid = agreementNetId,
@@ -172,8 +178,169 @@ public sealed class ClientAgreementServiceTests {
             repository => repository.GetByNetId(actorNetId, true),
             Times.Once);
         agreementRepository.Verify(
-            repository => repository.Update(agreement),
+            repository => repository.UpdateIsSelected(agreement.NetUid, true),
             Times.Once);
+        agreementRepository.Verify(
+            repository => repository.Update(It.IsAny<Agreement>()),
+            Times.Never);
+    }
+
+    [Fact]
+    public async Task An_agreement_outside_the_callers_client_tree_is_rejected_and_nothing_is_unselected() {
+        Guid actorNetId = Guid.NewGuid();
+        Agreement selectedAgreement = new() { NetUid = Guid.NewGuid(), IsSelected = true };
+        Agreement otherAgreement = new() { NetUid = Guid.NewGuid(), IsSelected = false };
+        Client directClient = new() { NetUid = actorNetId };
+        directClient.ClientAgreements.Add(new ClientAgreement { NetUid = Guid.NewGuid(), Agreement = selectedAgreement });
+        directClient.ClientAgreements.Add(new ClientAgreement { NetUid = Guid.NewGuid(), Agreement = otherAgreement });
+
+        Mock<IDbConnection> connection = new();
+        Mock<IDbConnectionFactory> connectionFactory = new();
+        connectionFactory
+            .Setup(factory => factory.NewSqlConnection())
+            .Returns(connection.Object);
+
+        Mock<IClientRepository> clientRepository = new();
+        clientRepository
+            .Setup(repository => repository.GetRootNetIdBySubClientNetId(actorNetId))
+            .Returns(Guid.Empty);
+        clientRepository
+            .Setup(repository => repository.GetByNetId(actorNetId, true))
+            .Returns(directClient);
+        Mock<IClientRepositoriesFactory> clientRepositoriesFactory = new();
+        clientRepositoriesFactory
+            .Setup(factory => factory.NewClientRepository(connection.Object))
+            .Returns(clientRepository.Object);
+
+        Mock<IAgreementRepository> agreementRepository = new();
+        Mock<IAgreementRepositoriesFactory> agreementRepositoriesFactory = new();
+        agreementRepositoriesFactory
+            .Setup(factory => factory.NewAgreementRepository(connection.Object))
+            .Returns(agreementRepository.Object);
+
+        ClientAgreementService service = CreateService(
+            connectionFactory.Object,
+            clientRepositoriesFactory.Object,
+            agreementRepositoriesFactory.Object);
+
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            service.UpdateSelectedClientAgreement(actorNetId, Guid.NewGuid()));
+
+        Assert.True(selectedAgreement.IsSelected);
+        Assert.False(otherAgreement.IsSelected);
+        agreementRepository.Verify(
+            repository => repository.Update(It.IsAny<Agreement>()),
+            Times.Never);
+        agreementRepository.Verify(
+            repository => repository.UpdateIsSelected(It.IsAny<Guid>(), It.IsAny<bool>()),
+            Times.Never);
+    }
+
+    [Fact]
+    public async Task Selecting_the_agreement_that_is_already_selected_writes_nothing() {
+        Guid actorNetId = Guid.NewGuid();
+        Guid selectedClientAgreementNetId = Guid.NewGuid();
+        Agreement selectedAgreement = new() { NetUid = Guid.NewGuid(), IsSelected = true };
+        Agreement otherAgreement = new() { NetUid = Guid.NewGuid(), IsSelected = false };
+        Client directClient = new() { NetUid = actorNetId };
+        directClient.ClientAgreements.Add(new ClientAgreement { NetUid = selectedClientAgreementNetId, Agreement = selectedAgreement });
+        directClient.ClientAgreements.Add(new ClientAgreement { NetUid = Guid.NewGuid(), Agreement = otherAgreement });
+
+        Mock<IDbConnection> connection = new();
+        Mock<IDbConnectionFactory> connectionFactory = new();
+        connectionFactory
+            .Setup(factory => factory.NewSqlConnection())
+            .Returns(connection.Object);
+
+        Mock<IClientRepository> clientRepository = new();
+        clientRepository
+            .Setup(repository => repository.GetRootNetIdBySubClientNetId(actorNetId))
+            .Returns(Guid.Empty);
+        clientRepository
+            .Setup(repository => repository.GetByNetId(actorNetId, true))
+            .Returns(directClient);
+        Mock<IClientRepositoriesFactory> clientRepositoriesFactory = new();
+        clientRepositoriesFactory
+            .Setup(factory => factory.NewClientRepository(connection.Object))
+            .Returns(clientRepository.Object);
+
+        Mock<IAgreementRepository> agreementRepository = new();
+        Mock<IAgreementRepositoriesFactory> agreementRepositoriesFactory = new();
+        agreementRepositoriesFactory
+            .Setup(factory => factory.NewAgreementRepository(connection.Object))
+            .Returns(agreementRepository.Object);
+
+        ClientAgreementService service = CreateService(
+            connectionFactory.Object,
+            clientRepositoriesFactory.Object,
+            agreementRepositoriesFactory.Object);
+
+        Client result = await service.UpdateSelectedClientAgreement(actorNetId, selectedClientAgreementNetId);
+
+        Assert.Same(directClient, result);
+        Assert.True(selectedAgreement.IsSelected);
+        agreementRepository.Verify(
+            repository => repository.Update(It.IsAny<Agreement>()),
+            Times.Never);
+        agreementRepository.Verify(
+            repository => repository.UpdateIsSelected(It.IsAny<Guid>(), It.IsAny<bool>()),
+            Times.Never);
+    }
+
+    [Fact]
+    public async Task A_workplace_can_select_only_an_agreement_assigned_to_it() {
+        Guid actorNetId = Guid.NewGuid();
+        Guid assignedNetId = Guid.NewGuid();
+        WorkplaceClientAgreement selected = new() {
+            IsSelected = true,
+            ClientAgreement = new ClientAgreement { NetUid = Guid.NewGuid() }
+        };
+        WorkplaceClientAgreement assigned = new() {
+            IsSelected = false,
+            ClientAgreement = new ClientAgreement { NetUid = assignedNetId }
+        };
+        GBA.Domain.Entities.Workplace workplace = new() { MainClient = new Client { NetUid = Guid.NewGuid() } };
+        workplace.WorkplaceClientAgreements.Add(selected);
+        workplace.WorkplaceClientAgreements.Add(assigned);
+
+        Mock<IWorkplaceRepository> workplaceRepository = new();
+        workplaceRepository
+            .Setup(repository => repository.GetByNetIdWithClient(actorNetId))
+            .Returns(workplace);
+        ClientAgreementService service = CreateWorkplaceService(actorNetId, workplaceRepository);
+
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            service.UpdateSelectedClientAgreement(actorNetId, Guid.NewGuid()));
+
+        Assert.True(selected.IsSelected);
+        workplaceRepository.Verify(
+            repository => repository.UpdateWorkplaceClientAgreement(It.IsAny<WorkplaceClientAgreement>()),
+            Times.Never);
+
+        Client result = await service.UpdateSelectedClientAgreement(actorNetId, assignedNetId);
+
+        Assert.Same(workplace.MainClient, result);
+        Assert.Same(workplace, result.CurrentWorkplace);
+        Assert.False(selected.IsSelected);
+        Assert.True(assigned.IsSelected);
+    }
+
+    [Fact]
+    public async Task A_caller_that_is_neither_a_client_nor_a_workplace_is_rejected_instead_of_crashing() {
+        Guid actorNetId = Guid.NewGuid();
+        Mock<IWorkplaceRepository> missingWorkplace = new();
+        missingWorkplace
+            .Setup(repository => repository.GetByNetIdWithClient(actorNetId))
+            .Returns((GBA.Domain.Entities.Workplace)null!);
+        Mock<IWorkplaceRepository> orphanWorkplace = new();
+        orphanWorkplace
+            .Setup(repository => repository.GetByNetIdWithClient(actorNetId))
+            .Returns(new GBA.Domain.Entities.Workplace());
+
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            CreateWorkplaceService(actorNetId, missingWorkplace).UpdateSelectedClientAgreement(actorNetId, Guid.NewGuid()));
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            CreateWorkplaceService(actorNetId, orphanWorkplace).UpdateSelectedClientAgreement(actorNetId, Guid.NewGuid()));
     }
 
     [Fact]
@@ -243,6 +410,40 @@ public sealed class ClientAgreementServiceTests {
         Assert.Equal("FX00001", stored.Number);
     }
 
+    private static ClientAgreementService CreateWorkplaceService(
+        Guid actorNetId,
+        Mock<IWorkplaceRepository> workplaceRepository) {
+        Mock<IDbConnection> connection = new();
+        Mock<IDbConnectionFactory> connectionFactory = new();
+        connectionFactory
+            .Setup(factory => factory.NewSqlConnection())
+            .Returns(connection.Object);
+
+        Mock<IClientRepository> clientRepository = new();
+        clientRepository
+            .Setup(repository => repository.GetRootNetIdBySubClientNetId(actorNetId))
+            .Returns(Guid.Empty);
+        clientRepository
+            .Setup(repository => repository.GetByNetId(actorNetId, true))
+            .Returns((Client)null!);
+        Mock<IClientRepositoriesFactory> clientRepositoriesFactory = new();
+        clientRepositoriesFactory
+            .Setup(factory => factory.NewClientRepository(connection.Object))
+            .Returns(clientRepository.Object);
+        clientRepositoriesFactory
+            .Setup(factory => factory.NewWorkplaceRepository(connection.Object))
+            .Returns(workplaceRepository.Object);
+
+        Mock<IAgreementRepositoriesFactory> agreementRepositoriesFactory = new();
+        agreementRepositoriesFactory
+            .Setup(factory => factory.NewAgreementRepository(connection.Object))
+            .Returns(Mock.Of<IAgreementRepository>());
+
+        return CreateService(
+            connectionFactory.Object,
+            clientRepositoriesFactory.Object,
+            agreementRepositoriesFactory.Object);
+    }
 
     private static ClientAgreementService CreateService(
         IDbConnectionFactory connectionFactory,

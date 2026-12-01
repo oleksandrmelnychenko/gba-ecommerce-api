@@ -1,5 +1,6 @@
 using System;
 using System.Data;
+using System.Linq;
 using System.Threading.Tasks;
 using GBA.Domain.DbConnectionFactory.Contracts;
 using GBA.Domain.Entities;
@@ -11,6 +12,7 @@ using GBA.Domain.Repositories.Currencies.Contracts;
 using GBA.Domain.Repositories.Organizations.Contracts;
 using GBA.Domain.Repositories.Pricings.Contracts;
 using GBA.Domain.Repositories.Storages.Contracts;
+using GBA.Services.Infrastructure;
 using GBA.Services.Services.Clients.Contracts;
 using Microsoft.Extensions.Logging;
 
@@ -177,15 +179,27 @@ public sealed class ClientAgreementService : IClientAgreementService {
         Guid agreementOwnerNetId = rootClientNetId == Guid.Empty ? clientNetId : rootClientNetId;
         Client client = clientRepository.GetByNetId(agreementOwnerNetId, true);
         if (client != null) {
-            foreach (ClientAgreement clientAgreement in client.ClientAgreements) {
-                clientAgreement.Agreement.IsSelected = clientAgreement.NetUid.Equals(clientAgreementNetId);
+            if (!client.ClientAgreements.Any(clientAgreement => clientAgreement.NetUid.Equals(clientAgreementNetId)))
+                throw new ArgumentException(ShopClientAgreements.RequiredMessage);
 
-                agreementRepository.Update(clientAgreement.Agreement);
+            foreach (ClientAgreement clientAgreement in client.ClientAgreements) {
+                bool isSelected = clientAgreement.NetUid.Equals(clientAgreementNetId);
+                if (clientAgreement.Agreement.IsSelected == isSelected) continue;
+
+                clientAgreement.Agreement.IsSelected = isSelected;
+
+                agreementRepository.UpdateIsSelected(clientAgreement.Agreement.NetUid, isSelected);
             }
         } else {
             IWorkplaceRepository workplaceRepository = _clientRepositoriesFactory.NewWorkplaceRepository(connection);
 
             Workplace workplace = workplaceRepository.GetByNetIdWithClient(clientNetId);
+            if (workplace?.MainClient == null ||
+                !workplace.WorkplaceClientAgreements.Any(workplaceClientAgreement =>
+                    workplaceClientAgreement.ClientAgreement != null &&
+                    workplaceClientAgreement.ClientAgreement.NetUid.Equals(clientAgreementNetId)))
+                throw new ArgumentException(ShopClientAgreements.RequiredMessage);
+
             client = workplace.MainClient;
             client.CurrentWorkplace = workplace;
 

@@ -47,6 +47,15 @@ public sealed class AgreementRepository : IAgreementRepository {
         );
     }
 
+    public void UpdateIsSelected(Guid netId, bool isSelected) {
+        _connection.Execute(
+            "UPDATE Agreement SET " +
+            "IsSelected = @IsSelected, Updated = getutcdate() " +
+            "WHERE NetUID = @NetUid ",
+            new { NetUid = netId, IsSelected = isSelected }
+        );
+    }
+
     public Agreement GetById(long id) {
         return _connection.Query<Agreement>(
                 "SELECT * FROM Agreement " +
