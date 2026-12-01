@@ -13,6 +13,8 @@ public interface ITransporterRepository {
 
     Transporter GetByNetId(Guid netId);
 
+    Transporter GetForEcommerceCheckout(long? id, Guid? netId);
+
     List<Transporter> GetAll();
 
     List<Transporter> GetAllByTransporterTypeNetId(Guid transporterTypeNetId);

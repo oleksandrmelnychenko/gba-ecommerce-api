@@ -544,6 +544,251 @@ public sealed class CheckoutSqlServiceTests(CheckoutSqlFixture fixture) {
         Assert.Empty(LinesCreatedSince(lineWatermark, OfferScopeProduct(scenario, 1)));
     }
 
+    [Fact]
+    public async Task A_quick_order_sale_takes_only_the_comment_and_the_delivery_choice_from_the_caller() {
+        if (!Ready(out CheckoutScenario scenario)) return;
+
+        RetailScenario retail = Retail();
+        Guid retailClientNetUid = CreateRetailClient();
+        (Guid foreignRecipientNetUid, Guid foreignAddressNetUid) = CreateDeliveryRecipient(scenario);
+        (long foreignRecipientId, long foreignAddressId) = DeliveryIds(foreignRecipientNetUid, foreignAddressNetUid);
+        ForeignLinks links = CreateForeignLinks(scenario);
+        Sale sale = QuickSale(retail);
+        sale.UserId = AnyUserId();
+        sale.IsAcceptedToPacking = true;
+        sale.IsMerged = true;
+        sale.ParentNetId = Guid.NewGuid();
+        sale.IsCashOnDelivery = true;
+        sale.CashOnDeliveryAmount = 999m;
+        sale.ShippingAmount = 77m;
+        sale.HasDocuments = true;
+        sale.IsPrintedPaymentInvoice = true;
+        sale.RetailClientId = links.RetailClientId;
+        sale.MisplacedSaleId = links.MisplacedSaleId;
+        sale.SaleInvoiceDocumentId = links.InvoiceDocumentId;
+        sale.CustomersOwnTtnId = links.OwnTtnId;
+        sale.WorkplaceId = links.WorkplaceId;
+        sale.DeliveryRecipientId = foreignRecipientId;
+        sale.DeliveryRecipientAddressId = foreignAddressId;
+        sale.DeliveryRecipient.Id = foreignRecipientId;
+        sale.DeliveryRecipient.NetUid = foreignRecipientNetUid;
+        sale.DeliveryRecipient.ClientId = scenario.ClientId;
+        sale.DeliveryRecipientAddress.Id = foreignAddressId;
+        sale.DeliveryRecipientAddress.NetUid = foreignAddressNetUid;
+        sale.DeliveryRecipientAddress.DeliveryRecipientId = foreignRecipientId;
+
+        await NewOrderService().GenerateNewRetailSale(sale, retailClientNetUid, true, NewAttempt());
+
+        StoredSale stored = ReadSale(RetailSaleId(retailClientNetUid));
+        Assert.Null(stored.UserId);
+        Assert.False(stored.IsAcceptedToPacking);
+        Assert.False(stored.IsMerged);
+        Assert.Null(stored.ParentNetId);
+        Assert.False(stored.IsCashOnDelivery);
+        Assert.Equal(0m, stored.CashOnDeliveryAmount);
+        Assert.Equal(0m, stored.ShippingAmount);
+        Assert.False(stored.HasDocuments);
+        Assert.False(stored.IsPrintedPaymentInvoice);
+        Assert.Null(stored.MisplacedSaleId);
+        Assert.Null(stored.SaleInvoiceDocumentId);
+        Assert.Null(stored.CustomersOwnTtnId);
+        Assert.Null(stored.WorkplaceId);
+        Assert.Null(stored.DeliveryRecipientId);
+        Assert.Null(stored.DeliveryRecipientAddressId);
+        Assert.Null(stored.TransporterId);
+        Assert.Equal("quick checkout atomicity test", stored.Comment);
+        Assert.True(stored.IsFullPayment);
+        Assert.NotEqual(links.RetailClientId, stored.RetailClientId);
+
+        Assert.True(await _crm.WaitForAsync("sales/update/ecommerce", 1, TimeSpan.FromSeconds(5)));
+        using JsonDocument payload = JsonDocument.Parse(_crm.Body("sales/update/ecommerce"));
+        JsonElement recipient = payload.RootElement.GetProperty("DeliveryRecipient");
+        Assert.Equal(0, recipient.GetProperty("Id").GetInt64());
+        Assert.Equal(Guid.Empty, recipient.GetProperty("NetUid").GetGuid());
+        Assert.Equal(0, recipient.GetProperty("ClientId").GetInt64());
+        Assert.Equal("Retail Buyer", recipient.GetProperty("FullName").GetString());
+        Assert.Equal("+380000000001", recipient.GetProperty("MobilePhone").GetString());
+        JsonElement address = payload.RootElement.GetProperty("DeliveryRecipientAddress");
+        Assert.Equal(0, address.GetProperty("Id").GetInt64());
+        Assert.Equal(Guid.Empty, address.GetProperty("NetUid").GetGuid());
+        Assert.Equal(0, address.GetProperty("DeliveryRecipientId").GetInt64());
+        Assert.Equal("Test street 2", address.GetProperty("Value").GetString());
+        Assert.Equal("Kyiv", address.GetProperty("City").GetString());
+    }
+
+    [Fact]
+    public async Task A_quick_order_stores_the_transporter_the_shop_offers_and_rejects_any_other() {
+        if (!Ready(out _)) return;
+
+        RetailScenario retail = Retail();
+        (long transporterId, Guid transporterNetUid, string transporterName) = SelectableTransporter();
+        Guid retailClientNetUid = CreateRetailClient();
+        Sale chosen = QuickSale(retail);
+        chosen.Transporter = new Transporter { NetUid = transporterNetUid, Name = "posted by the caller" };
+
+        await NewOrderService().GenerateNewRetailSale(chosen, retailClientNetUid, false, NewAttempt());
+
+        Assert.Equal(transporterId, ReadSale(RetailSaleId(retailClientNetUid)).TransporterId);
+        Assert.True(await _crm.WaitForAsync("sales/update/ecommerce", 1, TimeSpan.FromSeconds(5)));
+        using (JsonDocument payload = JsonDocument.Parse(_crm.Body("sales/update/ecommerce"))) {
+            JsonElement transporter = payload.RootElement.GetProperty("Transporter");
+            Assert.Equal(transporterId, transporter.GetProperty("Id").GetInt64());
+            Assert.Equal(transporterName, transporter.GetProperty("Name").GetString());
+        }
+
+        Guid rejectedRetailClientNetUid = CreateRetailClient();
+        double stockBefore = RetailStock(retail);
+        Sale removed = QuickSale(retail);
+        removed.TransporterId = DeletedTransporterId();
+        Sale unknown = QuickSale(retail);
+        unknown.Transporter = new Transporter { NetUid = Guid.NewGuid() };
+        Sale mismatched = QuickSale(retail);
+        mismatched.Transporter = new Transporter { Id = transporterId, NetUid = Guid.NewGuid() };
+
+        foreach (Sale rejected in new[] { removed, unknown, mismatched })
+            await Assert.ThrowsAsync<ArgumentException>(() =>
+                NewOrderService().GenerateNewRetailSale(rejected, rejectedRetailClientNetUid, false, NewAttempt()));
+
+        Assert.Equal(0, RetailSales(rejectedRetailClientNetUid));
+        Assert.Equal(stockBefore, RetailStock(retail));
+    }
+
+    [Fact]
+    public async Task An_invoice_checkout_sale_takes_only_what_the_shopper_may_choose() {
+        if (!Ready(out CheckoutScenario scenario)) return;
+
+        OrderItem item = await AddFreshCartItem(scenario, 0);
+        (Guid recipientNetUid, Guid addressNetUid) = CreateDeliveryRecipient(scenario);
+        (long recipientId, long addressId) = DeliveryIds(recipientNetUid, addressNetUid);
+        (long transporterId, Guid transporterNetUid, string transporterName) = SelectableTransporter();
+        ForeignLinks links = CreateForeignLinks(scenario);
+        Sale invoice = InvoiceFor(item, recipientNetUid, addressNetUid);
+        invoice.UserId = AnyUserId();
+        invoice.IsAcceptedToPacking = true;
+        invoice.IsMerged = true;
+        invoice.ParentNetId = Guid.NewGuid();
+        invoice.ShippingAmount = 77m;
+        invoice.IsPrintedPaymentInvoice = true;
+        invoice.IsFullPayment = true;
+        invoice.RetailClientId = links.RetailClientId;
+        invoice.MisplacedSaleId = links.MisplacedSaleId;
+        invoice.SaleInvoiceDocumentId = links.InvoiceDocumentId;
+        invoice.CustomersOwnTtnId = links.OwnTtnId;
+        invoice.WorkplaceId = links.WorkplaceId;
+        invoice.IsCashOnDelivery = true;
+        invoice.CashOnDeliveryAmount = 150.5m;
+        invoice.HasDocuments = true;
+        invoice.TransporterId = transporterId;
+        invoice.Transporter = new Transporter { Id = transporterId, NetUid = transporterNetUid, Name = "posted by the caller" };
+
+        CheckoutResult result = await NewOrderService().GenerateNewSaleWithInvoice(
+            invoice, scenario.ClientNetUid, false, scenario.WithVat, NewAttempt());
+
+        StoredSale stored = ReadSale(result.Sale.Id);
+        Assert.Null(stored.UserId);
+        Assert.False(stored.IsAcceptedToPacking);
+        Assert.False(stored.IsMerged);
+        Assert.Null(stored.ParentNetId);
+        Assert.Equal(0m, stored.ShippingAmount);
+        Assert.False(stored.IsPrintedPaymentInvoice);
+        Assert.False(stored.IsFullPayment);
+        Assert.Null(stored.RetailClientId);
+        Assert.Null(stored.MisplacedSaleId);
+        Assert.Null(stored.SaleInvoiceDocumentId);
+        Assert.Null(stored.CustomersOwnTtnId);
+        Assert.Null(stored.WorkplaceId);
+        Assert.True(stored.IsCashOnDelivery);
+        Assert.Equal(150.5m, stored.CashOnDeliveryAmount);
+        Assert.True(stored.HasDocuments);
+        Assert.Equal(transporterId, stored.TransporterId);
+        Assert.Equal(recipientId, stored.DeliveryRecipientId);
+        Assert.Equal(addressId, stored.DeliveryRecipientAddressId);
+        Assert.Equal("checkout atomicity test", stored.Comment);
+
+        Assert.True(await _crm.WaitForAsync("sales/update/ecommerce", 1, TimeSpan.FromSeconds(5)));
+        using JsonDocument payload = JsonDocument.Parse(_crm.Body("sales/update/ecommerce"));
+        JsonElement transporter = payload.RootElement.GetProperty("Transporter");
+        Assert.Equal(transporterId, transporter.GetProperty("Id").GetInt64());
+        Assert.Equal(transporterName, transporter.GetProperty("Name").GetString());
+    }
+
+    [Fact]
+    public async Task An_invoice_checkout_rejects_a_transporter_the_shop_does_not_offer_and_a_negative_cash_on_delivery() {
+        if (!Ready(out CheckoutScenario scenario)) return;
+
+        OrderItem item = await AddFreshCartItem(scenario, 0);
+        CartItemState before = ReadItem(item.NetUid);
+        Watermark watermark = CurrentWatermark();
+        (long transporterId, _, _) = SelectableTransporter();
+        Sale removed = InvoiceFor(item);
+        removed.TransporterId = DeletedTransporterId();
+        Sale unknown = InvoiceFor(item);
+        unknown.Transporter = new Transporter { NetUid = Guid.NewGuid() };
+        Sale mismatched = InvoiceFor(item);
+        mismatched.Transporter = new Transporter { Id = transporterId, NetUid = Guid.NewGuid() };
+        Sale negative = InvoiceFor(item);
+        negative.IsCashOnDelivery = true;
+        negative.CashOnDeliveryAmount = -1m;
+
+        foreach (Sale rejected in new[] { removed, unknown, mismatched, negative })
+            await Assert.ThrowsAsync<ArgumentException>(() =>
+                NewOrderService().GenerateNewSaleWithInvoice(
+                    rejected, scenario.ClientNetUid, false, scenario.WithVat, NewAttempt()));
+
+        CartItemState after = ReadItem(item.NetUid);
+        Assert.Equal(before.ClientShoppingCartId, after.ClientShoppingCartId);
+        Assert.Null(after.OrderId);
+        Assert.Equal(0, SalesCreatedSince(scenario, watermark));
+    }
+
+    [Fact]
+    public async Task An_invoice_checkout_forwards_a_typed_in_recipient_as_a_new_record() {
+        if (!Ready(out CheckoutScenario scenario)) return;
+
+        OrderItem item = await AddFreshCartItem(scenario, 0);
+        (Guid foreignRecipientNetUid, Guid foreignAddressNetUid) = CreateDeliveryRecipient(scenario);
+        (long foreignRecipientId, long foreignAddressId) = DeliveryIds(foreignRecipientNetUid, foreignAddressNetUid);
+        Sale invoice = InvoiceFor(item);
+        invoice.DeliveryRecipient = new DeliveryRecipient {
+            Id = foreignRecipientId,
+            ClientId = scenario.ClientId + 1,
+            FullName = "Typed Buyer",
+            MobilePhone = "+380000000009"
+        };
+        invoice.DeliveryRecipientAddress = new DeliveryRecipientAddress {
+            Id = foreignAddressId,
+            DeliveryRecipientId = foreignRecipientId,
+            Value = "Typed street 3",
+            City = "Lviv",
+            Department = "5"
+        };
+        long foreignOwnTtnId = CreateForeignLinks(scenario).OwnTtnId;
+        invoice.CustomersOwnTtnId = foreignOwnTtnId;
+        invoice.CustomersOwnTtn = new CustomersOwnTtn { Id = foreignOwnTtnId, Number = "59000123456789" };
+
+        CheckoutResult result = await NewOrderService().GenerateNewSaleWithInvoice(
+            invoice, scenario.ClientNetUid, false, scenario.WithVat, NewAttempt());
+
+        StoredSale stored = ReadSale(result.Sale.Id);
+        Assert.Null(stored.DeliveryRecipientId);
+        Assert.Null(stored.DeliveryRecipientAddressId);
+        Assert.NotNull(stored.CustomersOwnTtnId);
+        Assert.NotEqual(foreignOwnTtnId, stored.CustomersOwnTtnId);
+        Assert.Equal("59000123456789", OwnTtnNumber(stored.CustomersOwnTtnId.Value));
+        Assert.True(await _crm.WaitForAsync("sales/update/ecommerce", 1, TimeSpan.FromSeconds(5)));
+        using JsonDocument payload = JsonDocument.Parse(_crm.Body("sales/update/ecommerce"));
+        JsonElement recipient = payload.RootElement.GetProperty("DeliveryRecipient");
+        Assert.Equal(0, recipient.GetProperty("Id").GetInt64());
+        Assert.Equal(0, recipient.GetProperty("ClientId").GetInt64());
+        Assert.Equal("Typed Buyer", recipient.GetProperty("FullName").GetString());
+        Assert.Equal("+380000000009", recipient.GetProperty("MobilePhone").GetString());
+        JsonElement address = payload.RootElement.GetProperty("DeliveryRecipientAddress");
+        Assert.Equal(0, address.GetProperty("Id").GetInt64());
+        Assert.Equal(0, address.GetProperty("DeliveryRecipientId").GetInt64());
+        Assert.Equal("Lviv", address.GetProperty("City").GetString());
+        Assert.Equal("5", address.GetProperty("Department").GetString());
+    }
+
     private static async Task<T[]> SettleSameKeyRace<T>(IEnumerable<Task<T>> submissions) {
         Task<T>[] tasks = submissions.ToArray();
         await Task.WhenAll(tasks.Select(task => task.ContinueWith(_ => { })));

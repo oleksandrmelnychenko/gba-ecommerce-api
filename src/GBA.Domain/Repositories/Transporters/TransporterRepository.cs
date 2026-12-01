@@ -124,6 +124,21 @@ public sealed class TransporterRepository : ITransporterRepository {
             .SingleOrDefault();
     }
 
+    public Transporter GetForEcommerceCheckout(long? id, Guid? netId) {
+        return _connection.Query<Transporter>(
+                "SELECT [Transporter].* " +
+                "FROM [Transporter] " +
+                "INNER JOIN [TransporterType] " +
+                "ON [TransporterType].ID = [Transporter].TransporterTypeID " +
+                "AND [TransporterType].Deleted = 0 " +
+                "WHERE [Transporter].Deleted = 0 " +
+                "AND (@Id IS NULL OR [Transporter].ID = @Id) " +
+                "AND (@NetId IS NULL OR [Transporter].NetUID = @NetId)",
+                new { Id = id, NetId = netId }
+            )
+            .SingleOrDefault();
+    }
+
     public void IncreasePriority(Guid netId) {
         _connection.Execute(
             "UPDATE Transporter SET " +

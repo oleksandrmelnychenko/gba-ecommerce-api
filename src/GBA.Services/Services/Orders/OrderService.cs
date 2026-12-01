@@ -25,6 +25,7 @@ using GBA.Domain.Entities.Sales;
 using GBA.Domain.EntityHelpers.ProductAvailabilityModels;
 using GBA.Domain.Entities.Sales.LifeCycleStatuses;
 using GBA.Domain.Entities.Sales.PaymentStatuses;
+using GBA.Domain.Entities.Transporters;
 using GBA.Domain.EntityHelpers;
 using GBA.Domain.EntityHelpers.SalesModels.Models;
 using GBA.Domain.Repositories.Agreements.Contracts;
@@ -36,6 +37,8 @@ using GBA.Domain.Repositories.ExchangeRates.Contracts;
 using GBA.Domain.Repositories.Products.Contracts;
 using GBA.Domain.Repositories.Sales.Contracts;
 using GBA.Domain.Repositories.Storages.Contracts;
+using GBA.Domain.Repositories.Transporters;
+using GBA.Domain.Repositories.Transporters.Contracts;
 using GBA.Domain.Repositories.Users.Contracts;
 using GBA.Services.Infrastructure;
 using GBA.Services.Infrastructure.Checkout;
@@ -50,6 +53,8 @@ public sealed class OrderService : IOrderService {
     internal const string CartCheckoutOperation = "ecommerce-cart-checkout-v1";
     internal const string InvoiceCheckoutOperation = "ecommerce-invoice-checkout-v1";
     internal const string QuickCheckoutOperation = "ecommerce-quick-checkout-v1";
+
+    private const decimal MaxCashOnDeliveryAmount = 100000000m;
 
     private static readonly JsonSerializerOptions _jsonSerializerOptions = new() {
         PropertyNameCaseInsensitive = true
@@ -66,6 +71,7 @@ public sealed class OrderService : IOrderService {
     private readonly IRetailClientRepositoriesFactory _retailClientRepositoriesFactory;
     private readonly ISaleRepositoriesFactory _saleRepositoriesFactory;
     private readonly IStorageRepositoryFactory _storageRepositoryFactory;
+    private readonly ITransporterRepositoriesFactory _transporterRepositoriesFactory;
     private readonly IUserRepositoriesFactory _userRepositoriesFactory;
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly ISearchReindexSignal _reindexSignal;
@@ -88,7 +94,9 @@ public sealed class OrderService : IOrderService {
         IHttpClientFactory httpClientFactory,
         IClientResourceAccessService clientResourceAccessService,
         ISearchReindexSignal reindexSignal,
-        ICheckoutExecutor checkoutExecutor) {
+        ICheckoutExecutor checkoutExecutor,
+        ITransporterRepositoriesFactory transporterRepositoriesFactory = null) {
+        _transporterRepositoriesFactory = transporterRepositoriesFactory ?? new TransporterRepositoriesFactory();
         _saleRepositoriesFactory = saleRepositoriesFactory;
         _reindexSignal = reindexSignal;
         _clientRepositoriesFactory = clientRepositoriesFactory;
@@ -112,6 +120,71 @@ public sealed class OrderService : IOrderService {
             throw new ArgumentException(
                 $"Sale comment cannot exceed {Sale.CommentMaxLength} characters.",
                 nameof(sale));
+    }
+
+    private Transporter ResolveRequestedTransporter(IDbConnection connection, Sale requested) {
+        Guid netId = requested.Transporter?.NetUid ?? Guid.Empty;
+        long id = requested.Transporter?.Id > 0
+            ? requested.Transporter.Id
+            : netId == Guid.Empty && requested.TransporterId > 0
+                ? requested.TransporterId.Value
+                : 0;
+        if (netId == Guid.Empty && id <= 0) return null;
+
+        Transporter transporter = _transporterRepositoriesFactory
+            .NewTransporterRepository(connection)
+            .GetForEcommerceCheckout(id > 0 ? id : null, netId == Guid.Empty ? null : netId);
+        if (transporter == null)
+            throw new ArgumentException("Transporter is invalid.");
+
+        return new Transporter {
+            Id = transporter.Id,
+            NetUid = transporter.NetUid,
+            Name = transporter.Name
+        };
+    }
+
+    private static Sale NewShopSale(string comment) {
+        return new Sale {
+            Comment = comment,
+            UserId = null,
+            DeliveryRecipientId = null,
+            DeliveryRecipientAddressId = null,
+            TransporterId = null,
+            ParentNetId = null,
+            IsMerged = false,
+            SaleInvoiceDocumentId = null,
+            IsCashOnDelivery = false,
+            HasDocuments = false,
+            CashOnDeliveryAmount = 0m,
+            ShippingAmount = 0m,
+            IsPrintedPaymentInvoice = false,
+            IsAcceptedToPacking = false,
+            RetailClientId = null,
+            IsFullPayment = false,
+            MisplacedSaleId = null,
+            WorkplaceId = null,
+            CustomersOwnTtnId = null
+        };
+    }
+
+    private static DeliveryRecipient NewDeliveryRecipient(DeliveryRecipient requested) {
+        return requested == null
+            ? null
+            : new DeliveryRecipient {
+                FullName = requested.FullName,
+                MobilePhone = requested.MobilePhone
+            };
+    }
+
+    private static DeliveryRecipientAddress NewDeliveryRecipientAddress(DeliveryRecipientAddress requested) {
+        return requested == null
+            ? null
+            : new DeliveryRecipientAddress {
+                Value = requested.Value,
+                Department = requested.Department,
+                City = requested.City
+            };
     }
 
     private decimal ResolveLiveProductExchangeRate(
@@ -544,7 +617,7 @@ public sealed class OrderService : IOrderService {
         Func<Sale> nextSale = CheckoutRetry.AttemptInput(requestedSale);
 
         return Task.FromResult(_checkoutExecutor.Execute(request, connection => {
-            Sale sale = nextSale();
+            Sale requested = nextSale();
             IOrderItemRepository orderItemRepository = _saleRepositoriesFactory.NewOrderItemRepository(connection);
             IProductAvailabilityRepository productAvailabilityRepository = _productRepositoriesFactory.NewProductAvailabilityRepository(connection);
             IProductReservationRepository productReservationRepository = _productRepositoriesFactory.NewProductReservationRepository(connection);
@@ -557,42 +630,59 @@ public sealed class OrderService : IOrderService {
 
             bool withVat = selectedClientAgreement.Agreement.WithVATAccounting;
 
-            if (sale?.Order?.OrderItems == null ||
-                sale.Order.OrderItems.Count == 0 ||
-                sale.Order.OrderItems.Count > 100)
+            if (requested?.Order?.OrderItems == null ||
+                requested.Order.OrderItems.Count == 0 ||
+                requested.Order.OrderItems.Count > 100)
                 throw new ArgumentException("Order must contain between 1 and 100 items.");
 
-            if (sale.DeliveryRecipient != null && sale.DeliveryRecipient.NetUid != Guid.Empty) {
+            decimal cashOnDeliveryAmount = requested.IsCashOnDelivery ? requested.CashOnDeliveryAmount : 0m;
+            if (cashOnDeliveryAmount < 0m || cashOnDeliveryAmount > MaxCashOnDeliveryAmount)
+                throw new ArgumentException("Cash on delivery amount is invalid.");
+
+            Sale sale = NewShopSale(requested.Comment);
+            sale.IsCashOnDelivery = requested.IsCashOnDelivery;
+            sale.CashOnDeliveryAmount = cashOnDeliveryAmount;
+            sale.HasDocuments = requested.HasDocuments;
+            sale.Order = new Order();
+
+            if (requested.DeliveryRecipient != null && requested.DeliveryRecipient.NetUid != Guid.Empty) {
                 if (!CheckoutTransaction.Suppressed(() =>
-                        _clientResourceAccessService.CanAccessDeliveryRecipient(clientNetId, sale.DeliveryRecipient.NetUid)))
+                        _clientResourceAccessService.CanAccessDeliveryRecipient(clientNetId, requested.DeliveryRecipient.NetUid)))
                     throw new ArgumentException("Delivery recipient is invalid.");
 
                 DeliveryRecipient recipient = _deliveryRepositoriesFactory
                     .NewDeliveryRecipientRepository(connection)
-                    .GetByNetId(sale.DeliveryRecipient.NetUid);
+                    .GetByNetId(requested.DeliveryRecipient.NetUid);
                 sale.DeliveryRecipient = recipient;
                 sale.DeliveryRecipientId = recipient.Id;
-            } else if (sale.DeliveryRecipientId.HasValue) {
+            } else if (requested.DeliveryRecipientId.HasValue) {
                 throw new ArgumentException("Delivery recipient is invalid.");
+            } else {
+                sale.DeliveryRecipient = NewDeliveryRecipient(requested.DeliveryRecipient);
             }
 
-            if (sale.DeliveryRecipientAddress != null && sale.DeliveryRecipientAddress.NetUid != Guid.Empty) {
+            if (requested.DeliveryRecipientAddress != null && requested.DeliveryRecipientAddress.NetUid != Guid.Empty) {
                 if (!CheckoutTransaction.Suppressed(() =>
-                        _clientResourceAccessService.CanAccessDeliveryRecipientAddress(clientNetId, sale.DeliveryRecipientAddress.NetUid)))
+                        _clientResourceAccessService.CanAccessDeliveryRecipientAddress(clientNetId, requested.DeliveryRecipientAddress.NetUid)))
                     throw new ArgumentException("Delivery recipient address is invalid.");
 
                 DeliveryRecipientAddress address = _deliveryRepositoriesFactory
                     .NewDeliveryRecipientAddressRepository(connection)
-                    .GetByNetId(sale.DeliveryRecipientAddress.NetUid);
+                    .GetByNetId(requested.DeliveryRecipientAddress.NetUid);
                 if (sale.DeliveryRecipient == null ||
                     address.DeliveryRecipientId != sale.DeliveryRecipient.Id)
                     throw new ArgumentException("Delivery recipient address is invalid.");
 
                 sale.DeliveryRecipientAddress = address;
                 sale.DeliveryRecipientAddressId = address.Id;
-            } else if (sale.DeliveryRecipientAddressId.HasValue) {
+            } else if (requested.DeliveryRecipientAddressId.HasValue) {
                 throw new ArgumentException("Delivery recipient address is invalid.");
+            } else {
+                sale.DeliveryRecipientAddress = NewDeliveryRecipientAddress(requested.DeliveryRecipientAddress);
             }
+
+            sale.Transporter = ResolveRequestedTransporter(connection, requested);
+            sale.TransporterId = sale.Transporter?.Id;
 
             Order order = new() {
                 OrderSource = OrderSource.Shop,
@@ -637,7 +727,7 @@ public sealed class OrderService : IOrderService {
 
             HashSet<Guid> requestedItemNetIds = new();
             List<OrderItem> authorizedOrderItems = new();
-            foreach (OrderItem requestedItem in sale.Order.OrderItems) {
+            foreach (OrderItem requestedItem in requested.Order.OrderItems) {
                 if (requestedItem == null || requestedItem.NetUid == Guid.Empty ||
                     !requestedItemNetIds.Add(requestedItem.NetUid))
                     throw new ArgumentException("Order item is invalid.");
@@ -935,8 +1025,11 @@ public sealed class OrderService : IOrderService {
 
             ISaleRepository saleRepository = _saleRepositoriesFactory.NewSaleRepository(connection);
 
-            if (sale.CustomersOwnTtn != null && !(sale.CustomersOwnTtn.IsNew() && sale.CustomersOwnTtn.IsEmpty()))
-                sale.CustomersOwnTtnId = saleRepository.AddCustomersOwnTtn(sale.CustomersOwnTtn);
+            if (requested.CustomersOwnTtn != null && !requested.CustomersOwnTtn.IsEmpty())
+                sale.CustomersOwnTtnId = saleRepository.AddCustomersOwnTtn(new CustomersOwnTtn {
+                    Number = requested.CustomersOwnTtn.Number,
+                    TtnPDFPath = requested.CustomersOwnTtn.TtnPDFPath
+                });
 
             sale.Id = saleRepository.Add(sale);
 
@@ -1013,7 +1106,7 @@ public sealed class OrderService : IOrderService {
         Func<Sale> nextSale = CheckoutRetry.AttemptInput(requestedSale);
 
         CheckoutResult result = _checkoutExecutor.Execute(request, connection => {
-            Sale sale = nextSale();
+            Sale requested = nextSale();
             IOrderItemRepository orderItemRepository = _saleRepositoriesFactory.NewOrderItemRepository(connection);
             IProductAvailabilityRepository productAvailabilityRepository = _productRepositoriesFactory.NewProductAvailabilityRepository(connection);
             IProductReservationRepository productReservationRepository = _productRepositoriesFactory.NewProductReservationRepository(connection);
@@ -1033,6 +1126,12 @@ public sealed class OrderService : IOrderService {
             if (storage == null || !storage.OrganizationId.HasValue)
                 throw new InvalidOperationException("Retail storage is not configured.");
 
+            Sale sale = NewShopSale(requested.Comment);
+            sale.DeliveryRecipient = NewDeliveryRecipient(requested.DeliveryRecipient);
+            sale.DeliveryRecipientAddress = NewDeliveryRecipientAddress(requested.DeliveryRecipientAddress);
+            sale.Transporter = ResolveRequestedTransporter(connection, requested);
+            sale.TransporterId = sale.Transporter?.Id;
+
             List<OrderItem> misplacedOrderItems = new();
 
             ClientAgreement clientAgreement =
@@ -1047,7 +1146,7 @@ public sealed class OrderService : IOrderService {
                 ClientAgreementId = clientAgreement.Id
             };
 
-            List<OrderItem> requestedOrderItems = sale.Order.OrderItems
+            List<OrderItem> requestedOrderItems = requested.Order.OrderItems
                 .Where(i => i.Qty > 0)
                 .Select(ShopOrderLines.FromRequest)
                 .ToList();

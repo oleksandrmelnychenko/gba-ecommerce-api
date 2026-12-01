@@ -129,6 +129,8 @@ public sealed class CheckoutSqlFixture : IDisposable {
 public sealed class RecordingCrmHandler : HttpMessageHandler {
     public ConcurrentQueue<string> Paths { get; } = new();
 
+    public ConcurrentQueue<(string Path, string Body)> Requests { get; } = new();
+
     public IHttpClientFactory Factory() {
         Mock<IHttpClientFactory> factory = new();
         factory
@@ -141,6 +143,10 @@ public sealed class RecordingCrmHandler : HttpMessageHandler {
         return Paths.Count(path => path.Contains(pathFragment, StringComparison.Ordinal));
     }
 
+    public string Body(string pathFragment) {
+        return Requests.Last(request => request.Path.Contains(pathFragment, StringComparison.Ordinal)).Body;
+    }
+
     public async Task<bool> WaitForAsync(string pathFragment, int expected, TimeSpan timeout) {
         DateTime deadline = DateTime.UtcNow + timeout;
         while (DateTime.UtcNow < deadline) {
@@ -151,10 +157,12 @@ public sealed class RecordingCrmHandler : HttpMessageHandler {
         return Count(pathFragment) >= expected;
     }
 
-    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) {
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) {
+        string body = request.Content == null ? string.Empty : await request.Content.ReadAsStringAsync(cancellationToken);
+        Requests.Enqueue((request.RequestUri!.PathAndQuery, body));
         Paths.Enqueue(request.RequestUri!.PathAndQuery);
-        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) {
+        return new HttpResponseMessage(HttpStatusCode.OK) {
             Content = new StringContent("{}")
-        });
+        };
     }
 }
