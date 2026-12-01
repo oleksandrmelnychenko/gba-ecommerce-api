@@ -3,6 +3,7 @@ using GBA.Common.ResponseBuilder.Contracts;
 using GBA.Common.WebApi;
 using GBA.Common.WebApi.RoutingConfiguration.Maps;
 using GBA.Services.Services.Regions.Contracts;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.OutputCaching;
 
@@ -14,6 +15,7 @@ public sealed class RegionsController(
     IResponseFactory responseFactory)
     : WebApiControllerBase(responseFactory) {
     [HttpGet]
+    [AllowAnonymous]
     [AssignActionRoute(RegionsSegments.GET_ALL)]
     [OutputCache(PolicyName = "Regions")]
     public async Task<IActionResult> GetAllRegions() {

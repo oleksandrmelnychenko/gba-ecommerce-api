@@ -12,6 +12,7 @@ using GBA.Domain.EntityHelpers;
 using GBA.Services.Services.Clients.Contracts;
 using GBA.Services.Services.Clients;
 using GBA.Services.Services.UserManagement.Contracts;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 
@@ -29,6 +30,7 @@ public sealed class UserManagementController(
     private static readonly Regex _phoneNumberPattern = new(@"^\d{9,15}$", RegexOptions.Compiled);
 
     [HttpPost]
+    [AllowAnonymous]
     [AssignActionRoute(UserManagementSegments.SIGN_UP)]
     [EnableRateLimiting("auth")]
     [Consumes("application/json")]
@@ -75,6 +77,7 @@ public sealed class UserManagementController(
     }
 
     [HttpPost]
+    [AllowAnonymous]
     [AssignActionRoute(UserManagementSegments.GET_TOKEN)]
     [EnableRateLimiting("auth")]
     [Consumes("application/json")]
@@ -109,6 +112,7 @@ public sealed class UserManagementController(
     }
 
     [HttpPost]
+    [AllowAnonymous]
     [AssignActionRoute(UserManagementSegments.REFRESH_TOKEN)]
     [EnableRateLimiting("auth")]
     [Consumes("application/json")]
@@ -125,6 +129,7 @@ public sealed class UserManagementController(
     }
 
     [HttpPost]
+    [AllowAnonymous]
     [AssignActionRoute(UserManagementSegments.LOGOUT)]
     [EnableRateLimiting("logout")]
     [Consumes("application/json")]
@@ -149,6 +154,7 @@ public sealed class UserManagementController(
     }
 
     [HttpGet]
+    [AllowAnonymous]
     [AssignActionRoute(UserManagementSegments.IS_EMAIL_AVAILABLE)]
     [EnableRateLimiting("auth")]
     public async Task<IActionResult> CheckIsEmailAvaliable([FromQuery] string email) {

@@ -6,8 +6,14 @@ using System.Text;
 using System.Threading.Tasks;
 using GBA.Common.Configuration;
 using GBA.Common.IdentityConfiguration.Policies;
+using GBA.Common.WebApi.RoutingConfiguration.Maps;
+using GBA.Ecommerce.Controllers;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.ActionConstraints;
+using Microsoft.AspNetCore.Mvc.ApplicationModels;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.IdentityModel.Tokens;
@@ -62,6 +68,43 @@ public sealed class InternalAdministratorAuthorizationHandler : AuthorizationHan
     }
 }
 
+public sealed class PublicProductRoutes : IApplicationModelConvention {
+    private static readonly HashSet<string> _templates = new(StringComparer.OrdinalIgnoreCase) {
+        ProductsSegments.SEARCH,
+        ProductsSegments.GET_BY_NET_ID,
+        ProductsSegments.GET_BY_SLUG,
+        ProductsSegments.GET_ANALOGUES_BY_PRODUCT_NET_ID,
+        ProductsSegments.GET_COMPONENTS_BY_PRODUCT_NET_ID,
+        ProductsSegments.GET_ALL_BY_VENDOR_CODES
+    };
+
+    public void Apply(ApplicationModel application) {
+        foreach (ControllerModel controller in application.Controllers) {
+            if (controller.ControllerType.AsType() != typeof(ProductsController)) continue;
+
+            foreach (ActionModel action in controller.Actions)
+            foreach (SelectorModel selector in action.Selectors) {
+                if (!IsPublicRead(action, selector)) continue;
+
+                selector.EndpointMetadata.Add(new AllowAnonymousAttribute());
+            }
+        }
+    }
+
+    private static bool IsPublicRead(ActionModel action, SelectorModel selector) {
+        string? template = selector.AttributeRouteModel?.Template;
+        if (template == null || !_templates.Contains(template)) return false;
+        if (action.Attributes.OfType<IAuthorizeData>().Any()) return false;
+
+        string[] methods = selector.ActionConstraints
+            .OfType<HttpMethodActionConstraint>()
+            .SelectMany(constraint => constraint.HttpMethods)
+            .ToArray();
+
+        return methods.Length > 0 && methods.All(HttpMethods.IsGet);
+    }
+}
+
 public static class ShopAuthentication {
     public static IServiceCollection AddShopAuthentication(
         this IServiceCollection services,
@@ -103,6 +146,7 @@ public static class ShopAuthentication {
             options.DefaultPolicy = new AuthorizationPolicyBuilder(ShopAuthenticationSchemes.Customer)
                 .RequireAuthenticatedUser()
                 .Build();
+            options.FallbackPolicy = options.DefaultPolicy;
             options.AddPolicy(
                 DefaultPolicies.ShopAdministrativePolicy,
                 BuildAdministrativePolicy(administrativeSchemes, DefaultPolicies.AdministrativeRolesPolicy.Split(',')));
@@ -113,6 +157,7 @@ public static class ShopAuthentication {
 
         services.TryAddEnumerable(
             ServiceDescriptor.Singleton<IAuthorizationHandler, InternalAdministratorAuthorizationHandler>());
+        services.Configure<MvcOptions>(options => options.Conventions.Add(new PublicProductRoutes()));
 
         return services;
     }

@@ -6,6 +6,7 @@ using GBA.Common.WebApi.RoutingConfiguration.Maps;
 using GBA.Common.WebApi.RoutingConfiguration.Maps.Clients;
 using GBA.Domain.Entities.Clients;
 using GBA.Services.Services.Clients.Contracts;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 
@@ -17,6 +18,7 @@ public sealed class RetailClientController(
     IClientService clientService,
     IResponseFactory responseFactory) : WebApiControllerBase(responseFactory) {
     [HttpPost]
+    [AllowAnonymous]
     [AssignActionRoute(RetailClientSegments.ADD_NEW)]
     [Consumes("application/json")]
     [RequestSizeLimit(262144)]
@@ -34,6 +36,7 @@ public sealed class RetailClientController(
     }
 
     [HttpGet]
+    [AllowAnonymous]
     [AssignActionRoute(RetailClientSegments.GET)]
     public async Task<IActionResult> GetRetailClientByNetId([FromQuery] Guid netId) {
         if (netId.Equals(Guid.Empty))
@@ -43,6 +46,7 @@ public sealed class RetailClientController(
     }
 
     [HttpGet]
+    [AllowAnonymous]
     [AssignActionRoute(RetailClientSegments.GET_CHECK_ORDER_ITEM)]
     public async Task<IActionResult> GetRetailClientByNetIdCheckOrderItems([FromQuery] Guid netId) {
         if (netId.Equals(Guid.Empty))

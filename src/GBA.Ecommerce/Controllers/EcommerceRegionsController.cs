@@ -18,6 +18,7 @@ public sealed class EcommerceRegionsController(
     IOutputCacheStore outputCacheStore,
     IEcommerceRegionService ecommerceRegionService) : WebApiControllerBase(responseFactory) {
     [HttpGet]
+    [AllowAnonymous]
     [AssignActionRoute(EcommerceRegionsSegments.GET_ALL)]
     [OutputCache(PolicyName = "Regions")]
     public async Task<IActionResult> GetAllRegions() {

@@ -518,11 +518,6 @@ public class Startup {
         ConfigureRequestLocalization(app);
         app.UseCors(_corsPolicy);
         app.UseRateLimiter();
-        app.UseAuthentication();
-        app.UseAuthorization();
-        app.UseMiddleware<UserNetIdMiddleware>();
-        app.UseResponseCaching();
-        app.UseOutputCache();
         app.UseDefaultFiles();
         app.UseStaticFiles(new StaticFileOptions {
             RequestPath = "/documents",
@@ -532,6 +527,11 @@ public class Startup {
                 ctx.Context.Response.Headers[HeaderNames.CacheControl] = "public,max-age=604800";
             }
         });
+        app.UseAuthentication();
+        app.UseAuthorization();
+        app.UseMiddleware<UserNetIdMiddleware>();
+        app.UseResponseCaching();
+        app.UseOutputCache();
 
         app.UseExceptionHandler(new ExceptionHandlerOptions {
             ExceptionHandler = async context => {
@@ -577,7 +577,7 @@ public class Startup {
                     });
                     await context.Response.WriteAsync(result);
                 }
-            });
+            }).AllowAnonymous();
         });
     }
 
