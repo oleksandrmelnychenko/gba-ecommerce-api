@@ -56,6 +56,20 @@ public sealed class RequestLoggingMiddlewareTests {
         Assert.Equal([LogLevel.Debug], logger.Levels);
     }
 
+    [Theory]
+    [InlineData(StatusCodes.Status200OK, LogLevel.Debug)]
+    [InlineData(StatusCodes.Status503ServiceUnavailable, LogLevel.Error)]
+    [InlineData(StatusCodes.Status500InternalServerError, LogLevel.Error)]
+    public async Task Host_health_endpoint_is_quiet_only_when_it_succeeds(int statusCode, LogLevel expected) {
+        DefaultHttpContext context = CreateContext(statusCode, [new LogSuccessAtDebugAttribute()]);
+        CollectingLogger<RequestLoggingMiddleware> logger = new();
+        RequestLoggingMiddleware middleware = new(_ => Task.CompletedTask);
+
+        await middleware.InvokeAsync(context, logger);
+
+        Assert.Equal([expected], logger.Levels);
+    }
+
     [Fact]
     public async Task Successful_ordinary_request_stays_at_information() {
         DefaultHttpContext context = CreateContext(StatusCodes.Status200OK, []);
@@ -109,7 +123,8 @@ public sealed class RequestLoggingMiddlewareTests {
     public void Health_endpoint_is_marked_so_its_successful_probes_are_not_logged_at_information() {
         string startup = File.ReadAllText(Path.Combine(CheckoutSqlFixture.FindRepositoryRoot(), "src/GBA.Ecommerce/Startup.cs"));
 
-        Assert.Contains("}).WithMetadata(new HealthCheckEndpointAttribute());", startup, StringComparison.Ordinal);
+        Assert.Contains("}).WithMetadata(new LogSuccessAtDebugAttribute());", startup, StringComparison.Ordinal);
+        Assert.DoesNotContain("WithMetadata(new HealthCheckEndpointAttribute())", startup, StringComparison.Ordinal);
     }
 
     private static DefaultHttpContext CreateContext(

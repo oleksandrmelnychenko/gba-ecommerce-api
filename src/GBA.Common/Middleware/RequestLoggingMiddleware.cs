@@ -33,7 +33,8 @@ public sealed class RequestLoggingMiddleware {
                 Guid userNetId = context.GetUserNetId();
                 string method = context.Request.Method;
                 string path = context.Request.Path.Value;
-                bool isHealthCheck = IsHealthCheckEndpoint(context);
+                EndpointMetadataCollection metadata = context.GetEndpoint()?.Metadata;
+                bool isHealthCheck = metadata?.GetMetadata<HealthCheckEndpointAttribute>() != null;
 
                 if (statusCode >= 400) {
                     string queryKeys = string.Join(",", context.Request.Query.Keys.OrderBy(key => key));
@@ -48,16 +49,13 @@ public sealed class RequestLoggingMiddleware {
                     }
                 } else {
                     logger.Log(
-                        isHealthCheck ? LogLevel.Debug : LogLevel.Information,
+                        isHealthCheck || metadata?.GetMetadata<LogSuccessAtDebugAttribute>() != null
+                            ? LogLevel.Debug
+                            : LogLevel.Information,
                         "HTTP {RequestMethod} {RequestPath} responded {StatusCode} in {ElapsedMs:0.##} ms (user {UserNetId})",
                         method, path, statusCode, elapsedMs, userNetId);
                 }
             }
         }
-    }
-
-    private static bool IsHealthCheckEndpoint(HttpContext context) {
-        return context.GetEndpoint()?.Metadata
-            .GetMetadata<HealthCheckEndpointAttribute>() != null;
     }
 }

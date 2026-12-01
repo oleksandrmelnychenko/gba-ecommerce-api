@@ -570,7 +570,7 @@ public class Startup {
                     });
                     await context.Response.WriteAsync(result);
                 }
-            }).WithMetadata(new HealthCheckEndpointAttribute());
+            }).WithMetadata(new LogSuccessAtDebugAttribute());
         });
     }
 
