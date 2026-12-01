@@ -1161,10 +1161,12 @@ public sealed partial class ElasticsearchSyncSafetyTests {
         public int FingerprintReads { get; private set; }
 
         public List<ProductSyncData> AllProducts { get; set; } = [];
+        public TimeSpan AllProductsDelay { get; set; }
 
-        public Task<List<ProductSyncData>> GetAllProductsAsync() {
+        public async Task<List<ProductSyncData>> GetAllProductsAsync() {
             AllProductsCalls++;
-            return Task.FromResult(AllProducts.ToList());
+            await Task.Delay(AllProductsDelay);
+            return AllProducts.ToList();
         }
 
         public Task<List<long>> GetChangedProductIdsAsync(DateTime since) {

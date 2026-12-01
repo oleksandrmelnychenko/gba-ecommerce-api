@@ -27,6 +27,7 @@ public static class SearchSyncMarkers {
     public const string SourceDatabase = "source-database";
     public const string RetailConfiguration = "retail-configuration";
     public const string ChangeFloor = "change-floor";
+    public const string LastFullRebuild = "last-full-rebuild";
 }
 
 public sealed class SearchSyncStateStore : ISearchSyncStateStore {

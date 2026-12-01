@@ -255,7 +255,11 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
             await _state.SetMarkerAsync(SearchSyncMarkers.SourceDatabase, sourceFingerprint, ct);
             await _state.SetMarkerAsync(SearchSyncMarkers.RetailConfiguration, retailSignature, ct);
             await WriteChangeFloorAsync(changeFloor, ct);
-            await _state.SetWatermarkAsync(runStart, ct);
+            await _state.SetMarkerAsync(
+                SearchSyncMarkers.LastFullRebuild,
+                runStart.ToString("O", CultureInfo.InvariantCulture),
+                ct);
+            await _state.SetWatermarkAsync(DateTime.UtcNow, ct);
 
             _log.LogInformation(
                 "Elasticsearch full rebuild completed: {Total} documents indexed in {ElapsedMs}ms",
@@ -486,7 +490,7 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
                 await _state.SetMarkerAsync(SearchSyncMarkers.RetailConfiguration, retailSignature, ct);
             }
             await WriteChangeFloorAsync(changeFloor, ct);
-            await _state.SetWatermarkAsync(runStart, ct);
+            await _state.SetWatermarkAsync(DateTime.UtcNow, ct);
 
             if (indexed > 0 || deleted > 0) {
                 _log.LogInformation(
