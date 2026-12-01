@@ -131,15 +131,6 @@ public sealed class ProductDocument {
     [JsonPropertyName("slugLocale")]
     public string SlugLocale { get; set; } = "";
 
-    [JsonPropertyName("retailPrice")]
-    public decimal RetailPrice { get; set; }
-
-    [JsonPropertyName("retailPriceVat")]
-    public decimal RetailPriceVat { get; set; }
-
-    [JsonPropertyName("retailCurrencyCode")]
-    public string RetailCurrencyCode { get; set; } = "EUR";
-
     [JsonPropertyName("updatedAt")]
     public DateTime UpdatedAt { get; set; }
 }

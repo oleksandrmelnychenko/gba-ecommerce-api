@@ -56,8 +56,7 @@ public sealed class ElasticsearchProductSearchService : IElasticsearchProductSea
         "image", "measureUnitId", "available", "availableQtyUk",
         "availableQtyUkVat", "availableQtyPl", "availableQtyPlVat",
         "availableQty", "isForWeb", "isForSale", "isForZeroSale", "slugId",
-        "slugNetUid", "slugUrl", "slugLocale", "retailPrice", "retailPriceVat",
-        "retailCurrencyCode", "updatedAt"
+        "slugNetUid", "slugUrl", "slugLocale", "updatedAt"
     };
 
     public ElasticsearchProductSearchService(
@@ -715,9 +714,6 @@ public sealed class ElasticsearchProductSearchService : IElasticsearchProductSea
             SlugNetUid = source.TryGetProperty("slugNetUid", out JsonElement slugNetUid) ? slugNetUid.GetString() ?? "" : "",
             SlugUrl = source.TryGetProperty("slugUrl", out JsonElement slugUrl) ? slugUrl.GetString() ?? "" : "",
             SlugLocale = source.TryGetProperty("slugLocale", out JsonElement slugLocale) ? slugLocale.GetString() ?? "" : "",
-            RetailPrice = source.TryGetProperty("retailPrice", out JsonElement rp) ? rp.GetDecimal() : 0,
-            RetailPriceVat = source.TryGetProperty("retailPriceVat", out JsonElement rpv) ? rpv.GetDecimal() : 0,
-            RetailCurrencyCode = source.TryGetProperty("retailCurrencyCode", out JsonElement rcc) ? rcc.GetString() ?? "EUR" : "EUR",
             UpdatedAt = source.TryGetProperty("updatedAt", out JsonElement updatedAt) && updatedAt.TryGetDateTime(out DateTime dt)
                 ? new DateTimeOffset(dt).ToUnixTimeSeconds()
                 : 0

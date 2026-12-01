@@ -68,10 +68,6 @@ FROM (
     UNION SELECT ProductID FROM ProductOriginalNumber WHERE Created > @Since
     UNION SELECT pon.ProductID FROM OriginalNumber on_ INNER JOIN ProductOriginalNumber pon ON pon.OriginalNumberID = on_.ID AND pon.Deleted = 0 WHERE on_.Updated > @Since
     UNION SELECT ProductID FROM ProductAvailability WHERE Updated > @Since
-    UNION SELECT ProductID FROM ProductPricing WHERE Updated > @Since
-    UNION SELECT ProductID FROM ProductPricing WHERE Created > @Since
-    UNION SELECT ProductID FROM ProductProductGroup WHERE Updated > @Since
-    UNION SELECT ProductID FROM ProductProductGroup WHERE Created > @Since
     UNION SELECT ProductID FROM ProductSlug WHERE Updated > @Since
     UNION SELECT ProductID FROM ProductSlug WHERE Created > @Since
 ) AS changed
@@ -80,23 +76,9 @@ CROSS APPLY (
 ) AS live
 OPTION (MAXDOP 1, OPTIMIZE FOR (@Since = '9999-12-31T23:59:59.997'), USE HINT ('DISABLE_ROW_MODE_MEMORY_GRANT_FEEDBACK', 'DISABLE_BATCH_MODE_MEMORY_GRANT_FEEDBACK'))";
 
-    internal const string HasGlobalRetailDependencyChangesSql = @"
-SELECT CAST(CASE
-    WHEN EXISTS (SELECT 1 FROM PricingProductGroupDiscount WHERE Updated > @Since)
-      OR EXISTS (SELECT 1 FROM PricingProductGroupDiscount WHERE Created > @Since)
-      OR EXISTS (SELECT 1 FROM ProductGroupDiscount WHERE Updated > @Since)
-      OR EXISTS (SELECT 1 FROM ProductGroupDiscount WHERE Created > @Since)
-    THEN 1 ELSE 0
-END AS bit)";
-
-    internal const string RetailConfigurationSignatureSql = @"
-;WITH RetailConfiguration AS (
+    private const string RetailConfigurationCte = @"RetailConfiguration AS (
     SELECT TOP (1)
         s.ID AS StorageId,
-        ca.NetUID AS AgreementNetUid,
-        a.PricingID AS PricingId,
-        a.WithVATAccounting AS WithVat,
-        c.Code AS CurrencyCode,
         s.Locale AS StorageLocale,
         s.ForDefective AS StorageForDefective,
         s.ForVatProducts AS StorageForVatProducts
@@ -119,39 +101,81 @@ END AS bit)";
     WHERE s.Deleted = 0
       AND s.ForEcommerce = 1
     ORDER BY s.RetailPriority, s.ID, a.IsSelected DESC, ca.ID
-),
-BasePricingHierarchy AS (
-    SELECT rc.PricingId AS OriginalPricingId, pr.ID AS CurrentPricingId, pr.BasePricingID
-    FROM RetailConfiguration rc
-    INNER JOIN Pricing pr ON pr.ID = rc.PricingId AND pr.Deleted = 0
-    UNION ALL
-    SELECT bph.OriginalPricingId, pr.ID, pr.BasePricingID
-    FROM Pricing pr
-    INNER JOIN BasePricingHierarchy bph ON pr.ID = bph.BasePricingID
-    WHERE pr.Deleted = 0
-)
-SELECT CASE WHEN EXISTS (SELECT 1 FROM RetailConfiguration) THEN CONVERT(varchar(64), HASHBYTES('SHA2_256', CONCAT(
-    (SELECT CONCAT(rc.StorageId, '|', rc.AgreementNetUid, '|', rc.PricingId, '|', rc.WithVat, '|', rc.CurrencyCode, '|', rc.StorageLocale, '|', rc.StorageForDefective, '|', rc.StorageForVatProducts) FROM RetailConfiguration rc),
-    '#',
-    (SELECT STRING_AGG(CONCAT(pr.ID, ':', pr.BasePricingID, ':', CONVERT(varchar(64), pr.CalculatedExtraCharge)), ',') WITHIN GROUP (ORDER BY pr.ID)
-     FROM (SELECT DISTINCT CurrentPricingId FROM BasePricingHierarchy) h
-     INNER JOIN Pricing pr ON pr.ID = h.CurrentPricingId)
-)), 2) END";
+)";
 
-    internal const string GlobalRetailDependencyProductIdsSql = @"
-SELECT ppg.ProductID
-FROM PricingProductGroupDiscount ppgd
-INNER JOIN ProductProductGroup ppg ON ppg.ProductGroupID = ppgd.ProductGroupID AND ppg.Deleted = 0
-INNER JOIN Product p ON p.ID = ppg.ProductID AND p.Deleted = 0
-WHERE ppgd.Updated > @Since OR ppgd.Created > @Since
-UNION
-SELECT ppg.ProductID
-FROM ProductGroupDiscount pgd
-INNER JOIN ClientAgreement ca ON ca.ID = pgd.ClientAgreementID AND ca.Deleted = 0
-INNER JOIN Client client ON client.ID = ca.ClientID AND client.IsForRetail = 1 AND client.Deleted = 0
-INNER JOIN ProductProductGroup ppg ON ppg.ProductGroupID = pgd.ProductGroupID AND ppg.Deleted = 0
-INNER JOIN Product p ON p.ID = ppg.ProductID AND p.Deleted = 0
-WHERE pgd.Updated > @Since OR pgd.Created > @Since";
+    internal const string RetailConfigurationSignatureSql = @"
+;WITH " + RetailConfigurationCte + @"
+SELECT CASE WHEN EXISTS (SELECT 1 FROM RetailConfiguration) THEN CONVERT(varchar(64), HASHBYTES('SHA2_256',
+    (SELECT CONCAT(rc.StorageId, '|', rc.StorageLocale, '|', rc.StorageForDefective, '|', rc.StorageForVatProducts) FROM RetailConfiguration rc)
+), 2) END";
+
+    private const string ProductProjectionSql = @"
+SELECT
+    p.ID AS Id,
+    p.NetUID AS NetUid,
+    p.VendorCode,
+    ISNULL(p.SearchVendorCode, '') AS SearchVendorCode,
+    ISNULL(p.Name, '') AS Name,
+    ISNULL(p.NameUA, '') AS NameUA,
+    ISNULL(p.Description, '') AS Description,
+    ISNULL(p.DescriptionUA, '') AS DescriptionUA,
+    ISNULL(p.MainOriginalNumber, '') AS MainOriginalNumber,
+    ISNULL(p.Size, '') AS Size,
+    LTRIM(RTRIM(CONCAT(ISNULL(p.SynonymsUA, ''), ' ', ISNULL(p.SearchSynonymsUA, '')))) AS Synonyms,
+    ISNULL(p.SearchName, '') AS SearchName,
+    ISNULL(p.SearchNameUA, '') AS SearchNameUA,
+    ISNULL(p.SearchDescription, '') AS SearchDescription,
+    ISNULL(p.SearchDescriptionUA, '') AS SearchDescriptionUA,
+    ISNULL(p.SearchSize, '') AS SearchSize,
+    ISNULL(p.PackingStandard, '') AS PackingStandard,
+    ISNULL(p.OrderStandard, '') AS OrderStandard,
+    ISNULL(p.UCGFEA, '') AS Ucgfea,
+    ISNULL(p.Volume, '') AS Volume,
+    ISNULL(p.[Top], '') AS [Top],
+    ISNULL(p.Weight, 0) AS Weight,
+    p.HasAnalogue,
+    p.HasComponent,
+    p.HasImage,
+    ISNULL(p.Image, '') AS Image,
+    p.MeasureUnitID AS MeasureUnitId,
+    ISNULL((SELECT TOP (1) CASE WHEN pa.Amount > 0 THEN pa.Amount ELSE 0 END FROM ProductAvailability pa INNER JOIN Storage s ON s.ID = pa.StorageID WHERE pa.ProductID = p.ID AND pa.StorageID = rc.StorageId AND pa.Deleted = 0 AND s.ForDefective = 0 AND s.ForEcommerce = 1 AND s.Locale = 'uk' AND s.ForVatProducts = 0 ORDER BY pa.ID), 0) AS AvailableQtyUk,
+    ISNULL((SELECT TOP (1) CASE WHEN pa.Amount > 0 THEN pa.Amount ELSE 0 END FROM ProductAvailability pa INNER JOIN Storage s ON s.ID = pa.StorageID WHERE pa.ProductID = p.ID AND pa.StorageID = rc.StorageId AND pa.Deleted = 0 AND s.ForDefective = 0 AND s.ForEcommerce = 1 AND s.Locale = 'uk' AND s.ForVatProducts = 1 ORDER BY pa.ID), 0) AS AvailableQtyUkVat,
+    ISNULL((SELECT TOP (1) CASE WHEN pa.Amount > 0 THEN pa.Amount ELSE 0 END FROM ProductAvailability pa INNER JOIN Storage s ON s.ID = pa.StorageID WHERE pa.ProductID = p.ID AND pa.StorageID = rc.StorageId AND pa.Deleted = 0 AND s.ForDefective = 0 AND s.ForEcommerce = 1 AND s.Locale = 'pl' AND s.ForVatProducts = 0 ORDER BY pa.ID), 0) AS AvailableQtyPl,
+    ISNULL((SELECT TOP (1) CASE WHEN pa.Amount > 0 THEN pa.Amount ELSE 0 END FROM ProductAvailability pa INNER JOIN Storage s ON s.ID = pa.StorageID WHERE pa.ProductID = p.ID AND pa.StorageID = rc.StorageId AND pa.Deleted = 0 AND s.ForDefective = 0 AND s.ForEcommerce = 1 AND s.Locale = 'pl' AND s.ForVatProducts = 1 ORDER BY pa.ID), 0) AS AvailableQtyPlVat,
+    ISNULL((SELECT SUM(pa.Amount) FROM ProductAvailability pa INNER JOIN Storage s ON s.ID = pa.StorageID WHERE pa.ProductID = p.ID AND pa.Deleted = 0 AND s.ForDefective = 0), 0) AS AvailableQty,
+    p.IsForWeb,
+    p.IsForSale,
+    p.IsForZeroSale,
+    CAST(CASE WHEN rc.StorageId IS NULL THEN 0 ELSE 1 END AS bit) AS HasRetailConfiguration,
+    ISNULL(ps.ID, 0) AS SlugId,
+    ISNULL(ps.NetUID, '00000000-0000-0000-0000-000000000000') AS SlugNetUid,
+    ISNULL(ps.Url, '') AS SlugUrl,
+    ISNULL(ps.Locale, '') AS SlugLocale,
+    p.Updated
+FROM Product p
+OUTER APPLY (
+    SELECT TOP (1) ps.ID, ps.NetUID, ps.Url, ps.Locale
+    FROM ProductSlug ps
+    WHERE ps.ProductID = p.ID
+      AND ps.Locale = 'uk'
+      AND ps.Deleted = 0
+    ORDER BY ps.Updated DESC, ps.ID DESC
+) ps
+LEFT JOIN RetailConfiguration rc ON 1 = 1";
+
+    internal const string AllProductsSql = @"
+;WITH " + RetailConfigurationCte + ProductProjectionSql + @"
+WHERE p.Deleted = 0
+ORDER BY p.ID";
+
+    internal const string ProductsByIdsSql = @"
+;WITH ChangedProductIds AS (
+    SELECT p.ID FROM (SELECT DISTINCT CAST([value] AS bigint) AS ID FROM OPENJSON(@IdsJson)) ids INNER JOIN Product p ON p.ID = ids.ID WHERE p.Deleted = 0
+),
+" + RetailConfigurationCte + ProductProjectionSql + @"
+INNER JOIN ChangedProductIds c ON c.ID = p.ID
+WHERE p.Deleted = 0
+ORDER BY p.ID";
 
     internal const string LiveProductCountSql = "SELECT COUNT_BIG(*) FROM Product WHERE Deleted = 0";
 
@@ -242,286 +266,7 @@ WHERE dt.database_id = DB_ID()
         using IDbConnection connection = connectionFactory();
         connection.Open();
 
-        const string sql = @"
-;WITH RetailConfiguration AS (
-    SELECT TOP (1)
-        s.ID AS StorageId,
-        ca.NetUID AS AgreementNetUid,
-        a.PricingID AS PricingId,
-        a.WithVATAccounting AS WithVat,
-        c.Code AS CurrencyCode
-    FROM Storage s
-    INNER JOIN Agreement a
-        ON a.OrganizationID = s.OrganizationID
-        AND a.WithVATAccounting = s.ForVatProducts
-        AND a.Deleted = 0
-        AND a.IsActive = 1
-    INNER JOIN ClientAgreement ca
-        ON ca.AgreementID = a.ID
-        AND ca.Deleted = 0
-    INNER JOIN Client client
-        ON client.ID = ca.ClientID
-        AND client.IsForRetail = 1
-        AND client.Deleted = 0
-    INNER JOIN Currency c
-        ON c.ID = a.CurrencyID
-        AND c.Deleted = 0
-    WHERE s.Deleted = 0
-      AND s.ForEcommerce = 1
-    ORDER BY s.RetailPriority, s.ID, a.IsSelected DESC, ca.ID
-),
-BasePricingHierarchy AS (
-    SELECT rc.PricingId AS OriginalPricingId, pr.ID AS CurrentPricingId, pr.BasePricingID
-    FROM RetailConfiguration rc
-    INNER JOIN Pricing pr ON pr.ID = rc.PricingId AND pr.Deleted = 0
-    UNION ALL
-    SELECT bph.OriginalPricingId, pr.ID, pr.BasePricingID
-    FROM Pricing pr
-    INNER JOIN BasePricingHierarchy bph ON pr.ID = bph.BasePricingID
-    WHERE pr.Deleted = 0
-),
-BasePricingIds AS (
-    SELECT OriginalPricingId, CurrentPricingId AS BasePricingId
-    FROM BasePricingHierarchy
-    WHERE BasePricingID IS NULL
-)
-SELECT
-    p.ID AS Id,
-    p.NetUID AS NetUid,
-    p.VendorCode,
-    ISNULL(p.SearchVendorCode, '') AS SearchVendorCode,
-    ISNULL(p.Name, '') AS Name,
-    ISNULL(p.NameUA, '') AS NameUA,
-    ISNULL(p.Description, '') AS Description,
-    ISNULL(p.DescriptionUA, '') AS DescriptionUA,
-    ISNULL(p.MainOriginalNumber, '') AS MainOriginalNumber,
-    ISNULL(p.Size, '') AS Size,
-    LTRIM(RTRIM(CONCAT(ISNULL(p.SynonymsUA, ''), ' ', ISNULL(p.SearchSynonymsUA, '')))) AS Synonyms,
-    ISNULL(p.SearchName, '') AS SearchName,
-    ISNULL(p.SearchNameUA, '') AS SearchNameUA,
-    ISNULL(p.SearchDescription, '') AS SearchDescription,
-    ISNULL(p.SearchDescriptionUA, '') AS SearchDescriptionUA,
-    ISNULL(p.SearchSize, '') AS SearchSize,
-    ISNULL(p.PackingStandard, '') AS PackingStandard,
-    ISNULL(p.OrderStandard, '') AS OrderStandard,
-    ISNULL(p.UCGFEA, '') AS Ucgfea,
-    ISNULL(p.Volume, '') AS Volume,
-    ISNULL(p.[Top], '') AS [Top],
-    ISNULL(p.Weight, 0) AS Weight,
-    p.HasAnalogue,
-    p.HasComponent,
-    p.HasImage,
-    ISNULL(p.Image, '') AS Image,
-    p.MeasureUnitID AS MeasureUnitId,
-    ISNULL((SELECT TOP (1) CASE WHEN pa.Amount > 0 THEN pa.Amount ELSE 0 END FROM ProductAvailability pa INNER JOIN Storage s ON s.ID = pa.StorageID WHERE pa.ProductID = p.ID AND pa.StorageID = rc.StorageId AND pa.Deleted = 0 AND s.ForDefective = 0 AND s.ForEcommerce = 1 AND s.Locale = 'uk' AND s.ForVatProducts = 0 ORDER BY pa.ID), 0) AS AvailableQtyUk,
-    ISNULL((SELECT TOP (1) CASE WHEN pa.Amount > 0 THEN pa.Amount ELSE 0 END FROM ProductAvailability pa INNER JOIN Storage s ON s.ID = pa.StorageID WHERE pa.ProductID = p.ID AND pa.StorageID = rc.StorageId AND pa.Deleted = 0 AND s.ForDefective = 0 AND s.ForEcommerce = 1 AND s.Locale = 'uk' AND s.ForVatProducts = 1 ORDER BY pa.ID), 0) AS AvailableQtyUkVat,
-    ISNULL((SELECT TOP (1) CASE WHEN pa.Amount > 0 THEN pa.Amount ELSE 0 END FROM ProductAvailability pa INNER JOIN Storage s ON s.ID = pa.StorageID WHERE pa.ProductID = p.ID AND pa.StorageID = rc.StorageId AND pa.Deleted = 0 AND s.ForDefective = 0 AND s.ForEcommerce = 1 AND s.Locale = 'pl' AND s.ForVatProducts = 0 ORDER BY pa.ID), 0) AS AvailableQtyPl,
-    ISNULL((SELECT TOP (1) CASE WHEN pa.Amount > 0 THEN pa.Amount ELSE 0 END FROM ProductAvailability pa INNER JOIN Storage s ON s.ID = pa.StorageID WHERE pa.ProductID = p.ID AND pa.StorageID = rc.StorageId AND pa.Deleted = 0 AND s.ForDefective = 0 AND s.ForEcommerce = 1 AND s.Locale = 'pl' AND s.ForVatProducts = 1 ORDER BY pa.ID), 0) AS AvailableQtyPlVat,
-    ISNULL((SELECT SUM(pa.Amount) FROM ProductAvailability pa INNER JOIN Storage s ON s.ID = pa.StorageID WHERE pa.ProductID = p.ID AND pa.Deleted = 0 AND s.ForDefective = 0), 0) AS AvailableQty,
-    p.IsForWeb,
-    p.IsForSale,
-    p.IsForZeroSale,
-    CAST(CASE WHEN rc.StorageId IS NULL THEN 0 ELSE 1 END AS bit) AS HasRetailConfiguration,
-    ISNULL(ps.ID, 0) AS SlugId,
-    ISNULL(ps.NetUID, '00000000-0000-0000-0000-000000000000') AS SlugNetUid,
-    ISNULL(ps.Url, '') AS SlugUrl,
-    ISNULL(ps.Locale, '') AS SlugLocale,
-    ISNULL(ROUND(
-        pp.Price + (pp.Price * COALESCE(
-            charge.CalculatedExtraCharge, pricing.CalculatedExtraCharge, 0) / 100.0)
-    , 2), 0) AS RetailPrice,
-    ISNULL(ROUND(
-        pp.Price + (pp.Price * COALESCE(
-            charge.CalculatedExtraCharge, pricing.CalculatedExtraCharge, 0) / 100.0)
-    , 2), 0) AS RetailPriceVat,
-    'EUR' AS RetailCurrencyCode,
-    p.Updated
-FROM Product p
-OUTER APPLY (
-    SELECT TOP (1) ps.ID, ps.NetUID, ps.Url, ps.Locale
-    FROM ProductSlug ps
-    WHERE ps.ProductID = p.ID
-      AND ps.Locale = 'uk'
-      AND ps.Deleted = 0
-    ORDER BY ps.Updated DESC, ps.ID DESC
-) ps
-LEFT JOIN RetailConfiguration rc ON 1 = 1
-OUTER APPLY (
-    SELECT TOP (1) ppg.ProductGroupID
-    FROM ProductProductGroup ppg
-    WHERE ppg.ProductID = p.ID
-      AND ppg.Deleted = 0
-) pg
-OUTER APPLY (
-    SELECT TOP (1) ppgd.CalculatedExtraCharge
-    FROM PricingProductGroupDiscount ppgd
-    WHERE ppgd.PricingID = rc.PricingId
-      AND ppgd.ProductGroupID = pg.ProductGroupID
-      AND ppgd.Deleted = 0
-) charge
-LEFT JOIN BasePricingIds bpi ON bpi.OriginalPricingId = rc.PricingId
-OUTER APPLY (
-    SELECT TOP (1) pp.Price
-    FROM ProductPricing pp
-    WHERE pp.ProductID = p.ID
-      AND pp.PricingID = bpi.BasePricingId
-      AND pp.Deleted = 0
-    ORDER BY pp.Updated DESC, pp.ID DESC
-) pp
-LEFT JOIN Pricing pricing ON pricing.ID = rc.PricingId AND pricing.Deleted = 0
-WHERE p.Deleted = 0
-ORDER BY p.ID";
-
-        IEnumerable<ProductSyncData> products = await connection.QueryAsync<ProductSyncData>(sql, commandTimeout: 600);
-        return products.AsList();
-    }
-
-    public async Task<List<ProductSyncData>> GetChangedProductsAsync(DateTime since) {
-        using IDbConnection connection = connectionFactory();
-        connection.Open();
-
-        const string sql = @"
-;WITH ChangedProductIds AS (
-    SELECT p.ID FROM Product p WHERE p.Deleted = 0 AND p.Updated > @Since
-    UNION
-    SELECT pon.ProductID AS ID FROM ProductOriginalNumber pon INNER JOIN Product p ON p.ID = pon.ProductID AND p.Deleted = 0 WHERE pon.Updated > @Since OR pon.Created > @Since
-    UNION
-    SELECT pon.ProductID AS ID FROM OriginalNumber on_ INNER JOIN ProductOriginalNumber pon ON pon.OriginalNumberID = on_.ID AND pon.Deleted = 0 INNER JOIN Product p ON p.ID = pon.ProductID AND p.Deleted = 0 WHERE on_.Updated > @Since
-    UNION
-    SELECT pa.ProductID AS ID FROM ProductAvailability pa INNER JOIN Product p ON p.ID = pa.ProductID AND p.Deleted = 0 WHERE pa.Updated > @Since
-    UNION
-    SELECT pp.ProductID AS ID FROM ProductPricing pp INNER JOIN Product p ON p.ID = pp.ProductID AND p.Deleted = 0 WHERE pp.Updated > @Since OR pp.Created > @Since
-    UNION
-    SELECT ppg.ProductID AS ID FROM ProductProductGroup ppg INNER JOIN Product p ON p.ID = ppg.ProductID AND p.Deleted = 0 WHERE ppg.Updated > @Since OR ppg.Created > @Since
-    UNION
-    SELECT ps.ProductID AS ID FROM ProductSlug ps INNER JOIN Product p ON p.ID = ps.ProductID AND p.Deleted = 0 WHERE ps.Updated > @Since OR ps.Created > @Since
-    UNION
-    SELECT ppg.ProductID AS ID
-    FROM PricingProductGroupDiscount ppgd
-    INNER JOIN ProductProductGroup ppg ON ppg.ProductGroupID = ppgd.ProductGroupID AND ppg.Deleted = 0
-    INNER JOIN Product p ON p.ID = ppg.ProductID AND p.Deleted = 0
-    WHERE ppgd.Updated > @Since OR ppgd.Created > @Since
-    UNION
-    SELECT ppg.ProductID AS ID
-    FROM ProductGroupDiscount pgd
-    INNER JOIN ClientAgreement ca ON ca.ID = pgd.ClientAgreementID AND ca.Deleted = 0
-    INNER JOIN Client client ON client.ID = ca.ClientID AND client.IsForRetail = 1 AND client.Deleted = 0
-    INNER JOIN ProductProductGroup ppg ON ppg.ProductGroupID = pgd.ProductGroupID AND ppg.Deleted = 0
-    INNER JOIN Product p ON p.ID = ppg.ProductID AND p.Deleted = 0
-    WHERE pgd.Updated > @Since OR pgd.Created > @Since
-),
-RetailConfiguration AS (
-    SELECT TOP (1)
-        s.ID AS StorageId,
-        ca.NetUID AS AgreementNetUid,
-        a.PricingID AS PricingId,
-        a.WithVATAccounting AS WithVat,
-        c.Code AS CurrencyCode
-    FROM Storage s
-    INNER JOIN Agreement a
-        ON a.OrganizationID = s.OrganizationID
-        AND a.WithVATAccounting = s.ForVatProducts
-        AND a.Deleted = 0
-        AND a.IsActive = 1
-    INNER JOIN ClientAgreement ca
-        ON ca.AgreementID = a.ID
-        AND ca.Deleted = 0
-    INNER JOIN Client client
-        ON client.ID = ca.ClientID
-        AND client.IsForRetail = 1
-        AND client.Deleted = 0
-    INNER JOIN Currency c
-        ON c.ID = a.CurrencyID
-        AND c.Deleted = 0
-    WHERE s.Deleted = 0
-      AND s.ForEcommerce = 1
-    ORDER BY s.RetailPriority, s.ID, a.IsSelected DESC, ca.ID
-),
-BasePricingHierarchy AS (
-    SELECT rc.PricingId AS OriginalPricingId, pr.ID AS CurrentPricingId, pr.BasePricingID
-    FROM RetailConfiguration rc
-    INNER JOIN Pricing pr ON pr.ID = rc.PricingId AND pr.Deleted = 0
-    UNION ALL
-    SELECT bph.OriginalPricingId, pr.ID, pr.BasePricingID
-    FROM Pricing pr
-    INNER JOIN BasePricingHierarchy bph ON pr.ID = bph.BasePricingID
-    WHERE pr.Deleted = 0
-),
-BasePricingIds AS (
-    SELECT OriginalPricingId, CurrentPricingId AS BasePricingId
-    FROM BasePricingHierarchy
-    WHERE BasePricingID IS NULL
-)
-SELECT
-    p.ID AS Id, p.NetUID AS NetUid, p.VendorCode,
-    ISNULL(p.SearchVendorCode, '') AS SearchVendorCode,
-    ISNULL(p.Name, '') AS Name, ISNULL(p.NameUA, '') AS NameUA,
-    ISNULL(p.Description, '') AS Description, ISNULL(p.DescriptionUA, '') AS DescriptionUA,
-    ISNULL(p.MainOriginalNumber, '') AS MainOriginalNumber, ISNULL(p.Size, '') AS Size,
-    LTRIM(RTRIM(CONCAT(ISNULL(p.SynonymsUA, ''), ' ', ISNULL(p.SearchSynonymsUA, '')))) AS Synonyms,
-    ISNULL(p.SearchName, '') AS SearchName, ISNULL(p.SearchNameUA, '') AS SearchNameUA,
-    ISNULL(p.SearchDescription, '') AS SearchDescription, ISNULL(p.SearchDescriptionUA, '') AS SearchDescriptionUA,
-    ISNULL(p.SearchSize, '') AS SearchSize,
-    ISNULL(p.PackingStandard, '') AS PackingStandard, ISNULL(p.OrderStandard, '') AS OrderStandard,
-    ISNULL(p.UCGFEA, '') AS Ucgfea, ISNULL(p.Volume, '') AS Volume,
-    ISNULL(p.[Top], '') AS [Top], ISNULL(p.Weight, 0) AS Weight,
-    p.HasAnalogue, p.HasComponent, p.HasImage, ISNULL(p.Image, '') AS Image, p.MeasureUnitID AS MeasureUnitId,
-    ISNULL((SELECT TOP (1) CASE WHEN pa.Amount > 0 THEN pa.Amount ELSE 0 END FROM ProductAvailability pa INNER JOIN Storage s ON s.ID = pa.StorageID WHERE pa.ProductID = p.ID AND pa.StorageID = rc.StorageId AND pa.Deleted = 0 AND s.ForDefective = 0 AND s.ForEcommerce = 1 AND s.Locale = 'uk' AND s.ForVatProducts = 0 ORDER BY pa.ID), 0) AS AvailableQtyUk,
-    ISNULL((SELECT TOP (1) CASE WHEN pa.Amount > 0 THEN pa.Amount ELSE 0 END FROM ProductAvailability pa INNER JOIN Storage s ON s.ID = pa.StorageID WHERE pa.ProductID = p.ID AND pa.StorageID = rc.StorageId AND pa.Deleted = 0 AND s.ForDefective = 0 AND s.ForEcommerce = 1 AND s.Locale = 'uk' AND s.ForVatProducts = 1 ORDER BY pa.ID), 0) AS AvailableQtyUkVat,
-    ISNULL((SELECT TOP (1) CASE WHEN pa.Amount > 0 THEN pa.Amount ELSE 0 END FROM ProductAvailability pa INNER JOIN Storage s ON s.ID = pa.StorageID WHERE pa.ProductID = p.ID AND pa.StorageID = rc.StorageId AND pa.Deleted = 0 AND s.ForDefective = 0 AND s.ForEcommerce = 1 AND s.Locale = 'pl' AND s.ForVatProducts = 0 ORDER BY pa.ID), 0) AS AvailableQtyPl,
-    ISNULL((SELECT TOP (1) CASE WHEN pa.Amount > 0 THEN pa.Amount ELSE 0 END FROM ProductAvailability pa INNER JOIN Storage s ON s.ID = pa.StorageID WHERE pa.ProductID = p.ID AND pa.StorageID = rc.StorageId AND pa.Deleted = 0 AND s.ForDefective = 0 AND s.ForEcommerce = 1 AND s.Locale = 'pl' AND s.ForVatProducts = 1 ORDER BY pa.ID), 0) AS AvailableQtyPlVat,
-    ISNULL((SELECT SUM(pa.Amount) FROM ProductAvailability pa INNER JOIN Storage s ON s.ID = pa.StorageID WHERE pa.ProductID = p.ID AND pa.Deleted = 0 AND s.ForDefective = 0), 0) AS AvailableQty,
-    p.IsForWeb, p.IsForSale, p.IsForZeroSale,
-    CAST(CASE WHEN rc.StorageId IS NULL THEN 0 ELSE 1 END AS bit) AS HasRetailConfiguration,
-    ISNULL(ps.ID, 0) AS SlugId, ISNULL(ps.NetUID, '00000000-0000-0000-0000-000000000000') AS SlugNetUid,
-    ISNULL(ps.Url, '') AS SlugUrl, ISNULL(ps.Locale, '') AS SlugLocale,
-    ISNULL(ROUND(
-        pp.Price + (pp.Price * COALESCE(
-            charge.CalculatedExtraCharge, pricing.CalculatedExtraCharge, 0) / 100.0)
-    , 2), 0) AS RetailPrice,
-    ISNULL(ROUND(
-        pp.Price + (pp.Price * COALESCE(
-            charge.CalculatedExtraCharge, pricing.CalculatedExtraCharge, 0) / 100.0)
-    , 2), 0) AS RetailPriceVat,
-    'EUR' AS RetailCurrencyCode, p.Updated
-FROM Product p
-INNER JOIN ChangedProductIds c ON c.ID = p.ID
-OUTER APPLY (
-    SELECT TOP (1) ps.ID, ps.NetUID, ps.Url, ps.Locale
-    FROM ProductSlug ps
-    WHERE ps.ProductID = p.ID
-      AND ps.Locale = 'uk'
-      AND ps.Deleted = 0
-    ORDER BY ps.Updated DESC, ps.ID DESC
-) ps
-LEFT JOIN RetailConfiguration rc ON 1 = 1
-OUTER APPLY (
-    SELECT TOP (1) ppg.ProductGroupID
-    FROM ProductProductGroup ppg
-    WHERE ppg.ProductID = p.ID
-      AND ppg.Deleted = 0
-) pg
-OUTER APPLY (
-    SELECT TOP (1) ppgd.CalculatedExtraCharge
-    FROM PricingProductGroupDiscount ppgd
-    WHERE ppgd.PricingID = rc.PricingId
-      AND ppgd.ProductGroupID = pg.ProductGroupID
-      AND ppgd.Deleted = 0
-) charge
-LEFT JOIN BasePricingIds bpi ON bpi.OriginalPricingId = rc.PricingId
-OUTER APPLY (
-    SELECT TOP (1) pp.Price
-    FROM ProductPricing pp
-    WHERE pp.ProductID = p.ID
-      AND pp.PricingID = bpi.BasePricingId
-      AND pp.Deleted = 0
-    ORDER BY pp.Updated DESC, pp.ID DESC
-) pp
-LEFT JOIN Pricing pricing ON pricing.ID = rc.PricingId AND pricing.Deleted = 0
-WHERE p.Deleted = 0
-ORDER BY p.ID";
-
-        IEnumerable<ProductSyncData> products = await connection.QueryAsync<ProductSyncData>(sql, new { Since = since }, commandTimeout: 300);
+        IEnumerable<ProductSyncData> products = await connection.QueryAsync<ProductSyncData>(AllProductsSql, commandTimeout: 600);
         return products.AsList();
     }
 
@@ -529,149 +274,12 @@ ORDER BY p.ID";
         using IDbConnection connection = connectionFactory();
         connection.Open();
 
-        IEnumerable<long> directIds = await connection.QueryAsync<long>(
+        IEnumerable<long> ids = await connection.QueryAsync<long>(
             DirectChangedProductIdsSql,
             new { Since = since },
             commandTimeout: 120);
-
-        HashSet<long> ids = new(directIds);
-
-        // Pricing/group discount mutations can fan out to every product in an affected
-        // group. Keep that expensive expansion out of the common incremental-sync plan:
-        // first use two index-friendly EXISTS probes, and compile/run the joins only when
-        // a global retail dependency actually changed inside the watermark window.
-        bool hasGlobalDependencyChanges = await connection.ExecuteScalarAsync<bool>(
-            HasGlobalRetailDependencyChangesSql,
-            new { Since = since },
-            commandTimeout: 30);
-
-        if (!hasGlobalDependencyChanges) {
-            return ids.ToList();
-        }
-
-        IEnumerable<long> dependencyIds = await connection.QueryAsync<long>(
-            GlobalRetailDependencyProductIdsSql,
-            new { Since = since },
-            commandTimeout: 120);
-
-        ids.UnionWith(dependencyIds);
-        return ids.ToList();
+        return ids.AsList();
     }
-
-    internal const string ProductsByIdsSql = @"
-;WITH ChangedProductIds AS (
-    SELECT p.ID FROM (SELECT DISTINCT CAST([value] AS bigint) AS ID FROM OPENJSON(@IdsJson)) ids INNER JOIN Product p ON p.ID = ids.ID WHERE p.Deleted = 0
-),
-RetailConfiguration AS (
-    SELECT TOP (1)
-        s.ID AS StorageId,
-        ca.NetUID AS AgreementNetUid,
-        a.PricingID AS PricingId,
-        a.WithVATAccounting AS WithVat,
-        c.Code AS CurrencyCode
-    FROM Storage s
-    INNER JOIN Agreement a
-        ON a.OrganizationID = s.OrganizationID
-        AND a.WithVATAccounting = s.ForVatProducts
-        AND a.Deleted = 0
-        AND a.IsActive = 1
-    INNER JOIN ClientAgreement ca
-        ON ca.AgreementID = a.ID
-        AND ca.Deleted = 0
-    INNER JOIN Client client
-        ON client.ID = ca.ClientID
-        AND client.IsForRetail = 1
-        AND client.Deleted = 0
-    INNER JOIN Currency c
-        ON c.ID = a.CurrencyID
-        AND c.Deleted = 0
-    WHERE s.Deleted = 0
-      AND s.ForEcommerce = 1
-    ORDER BY s.RetailPriority, s.ID, a.IsSelected DESC, ca.ID
-),
-BasePricingHierarchy AS (
-    SELECT rc.PricingId AS OriginalPricingId, pr.ID AS CurrentPricingId, pr.BasePricingID
-    FROM RetailConfiguration rc
-    INNER JOIN Pricing pr ON pr.ID = rc.PricingId AND pr.Deleted = 0
-    UNION ALL
-    SELECT bph.OriginalPricingId, pr.ID, pr.BasePricingID
-    FROM Pricing pr
-    INNER JOIN BasePricingHierarchy bph ON pr.ID = bph.BasePricingID
-    WHERE pr.Deleted = 0
-),
-BasePricingIds AS (
-    SELECT OriginalPricingId, CurrentPricingId AS BasePricingId
-    FROM BasePricingHierarchy
-    WHERE BasePricingID IS NULL
-)
-SELECT
-    p.ID AS Id, p.NetUID AS NetUid, p.VendorCode,
-    ISNULL(p.SearchVendorCode, '') AS SearchVendorCode,
-    ISNULL(p.Name, '') AS Name, ISNULL(p.NameUA, '') AS NameUA,
-    ISNULL(p.Description, '') AS Description, ISNULL(p.DescriptionUA, '') AS DescriptionUA,
-    ISNULL(p.MainOriginalNumber, '') AS MainOriginalNumber, ISNULL(p.Size, '') AS Size,
-    LTRIM(RTRIM(CONCAT(ISNULL(p.SynonymsUA, ''), ' ', ISNULL(p.SearchSynonymsUA, '')))) AS Synonyms,
-    ISNULL(p.SearchName, '') AS SearchName, ISNULL(p.SearchNameUA, '') AS SearchNameUA,
-    ISNULL(p.SearchDescription, '') AS SearchDescription, ISNULL(p.SearchDescriptionUA, '') AS SearchDescriptionUA,
-    ISNULL(p.SearchSize, '') AS SearchSize,
-    ISNULL(p.PackingStandard, '') AS PackingStandard, ISNULL(p.OrderStandard, '') AS OrderStandard,
-    ISNULL(p.UCGFEA, '') AS Ucgfea, ISNULL(p.Volume, '') AS Volume,
-    ISNULL(p.[Top], '') AS [Top], ISNULL(p.Weight, 0) AS Weight,
-    p.HasAnalogue, p.HasComponent, p.HasImage, ISNULL(p.Image, '') AS Image, p.MeasureUnitID AS MeasureUnitId,
-    ISNULL((SELECT TOP (1) CASE WHEN pa.Amount > 0 THEN pa.Amount ELSE 0 END FROM ProductAvailability pa INNER JOIN Storage s ON s.ID = pa.StorageID WHERE pa.ProductID = p.ID AND pa.StorageID = rc.StorageId AND pa.Deleted = 0 AND s.ForDefective = 0 AND s.ForEcommerce = 1 AND s.Locale = 'uk' AND s.ForVatProducts = 0 ORDER BY pa.ID), 0) AS AvailableQtyUk,
-    ISNULL((SELECT TOP (1) CASE WHEN pa.Amount > 0 THEN pa.Amount ELSE 0 END FROM ProductAvailability pa INNER JOIN Storage s ON s.ID = pa.StorageID WHERE pa.ProductID = p.ID AND pa.StorageID = rc.StorageId AND pa.Deleted = 0 AND s.ForDefective = 0 AND s.ForEcommerce = 1 AND s.Locale = 'uk' AND s.ForVatProducts = 1 ORDER BY pa.ID), 0) AS AvailableQtyUkVat,
-    ISNULL((SELECT TOP (1) CASE WHEN pa.Amount > 0 THEN pa.Amount ELSE 0 END FROM ProductAvailability pa INNER JOIN Storage s ON s.ID = pa.StorageID WHERE pa.ProductID = p.ID AND pa.StorageID = rc.StorageId AND pa.Deleted = 0 AND s.ForDefective = 0 AND s.ForEcommerce = 1 AND s.Locale = 'pl' AND s.ForVatProducts = 0 ORDER BY pa.ID), 0) AS AvailableQtyPl,
-    ISNULL((SELECT TOP (1) CASE WHEN pa.Amount > 0 THEN pa.Amount ELSE 0 END FROM ProductAvailability pa INNER JOIN Storage s ON s.ID = pa.StorageID WHERE pa.ProductID = p.ID AND pa.StorageID = rc.StorageId AND pa.Deleted = 0 AND s.ForDefective = 0 AND s.ForEcommerce = 1 AND s.Locale = 'pl' AND s.ForVatProducts = 1 ORDER BY pa.ID), 0) AS AvailableQtyPlVat,
-    ISNULL((SELECT SUM(pa.Amount) FROM ProductAvailability pa INNER JOIN Storage s ON s.ID = pa.StorageID WHERE pa.ProductID = p.ID AND pa.Deleted = 0 AND s.ForDefective = 0), 0) AS AvailableQty,
-    p.IsForWeb, p.IsForSale, p.IsForZeroSale,
-    CAST(CASE WHEN rc.StorageId IS NULL THEN 0 ELSE 1 END AS bit) AS HasRetailConfiguration,
-    ISNULL(ps.ID, 0) AS SlugId, ISNULL(ps.NetUID, '00000000-0000-0000-0000-000000000000') AS SlugNetUid,
-    ISNULL(ps.Url, '') AS SlugUrl, ISNULL(ps.Locale, '') AS SlugLocale,
-    ISNULL(ROUND(
-        pp.Price + (pp.Price * COALESCE(
-            charge.CalculatedExtraCharge, pricing.CalculatedExtraCharge, 0) / 100.0)
-    , 2), 0) AS RetailPrice,
-    ISNULL(ROUND(
-        pp.Price + (pp.Price * COALESCE(
-            charge.CalculatedExtraCharge, pricing.CalculatedExtraCharge, 0) / 100.0)
-    , 2), 0) AS RetailPriceVat,
-    'EUR' AS RetailCurrencyCode, p.Updated
-FROM Product p
-INNER JOIN ChangedProductIds c ON c.ID = p.ID
-OUTER APPLY (
-    SELECT TOP (1) ps.ID, ps.NetUID, ps.Url, ps.Locale
-    FROM ProductSlug ps
-    WHERE ps.ProductID = p.ID
-      AND ps.Locale = 'uk'
-      AND ps.Deleted = 0
-    ORDER BY ps.Updated DESC, ps.ID DESC
-) ps
-LEFT JOIN RetailConfiguration rc ON 1 = 1
-OUTER APPLY (
-    SELECT TOP (1) ppg.ProductGroupID
-    FROM ProductProductGroup ppg
-    WHERE ppg.ProductID = p.ID
-      AND ppg.Deleted = 0
-) pg
-OUTER APPLY (
-    SELECT TOP (1) ppgd.CalculatedExtraCharge
-    FROM PricingProductGroupDiscount ppgd
-    WHERE ppgd.PricingID = rc.PricingId
-      AND ppgd.ProductGroupID = pg.ProductGroupID
-      AND ppgd.Deleted = 0
-) charge
-LEFT JOIN BasePricingIds bpi ON bpi.OriginalPricingId = rc.PricingId
-OUTER APPLY (
-    SELECT TOP (1) pp.Price
-    FROM ProductPricing pp
-    WHERE pp.ProductID = p.ID
-      AND pp.PricingID = bpi.BasePricingId
-      AND pp.Deleted = 0
-    ORDER BY pp.Updated DESC, pp.ID DESC
-) pp
-LEFT JOIN Pricing pricing ON pricing.ID = rc.PricingId AND pricing.Deleted = 0
-WHERE p.Deleted = 0
-ORDER BY p.ID";
 
     public async Task<List<ProductSyncData>> GetProductsByIdsAsync(IReadOnlyCollection<long> ids) {
         if (ids.Count == 0) return new List<ProductSyncData>();
@@ -793,11 +401,6 @@ public sealed class ProductSyncData {
     public Guid SlugNetUid { get; set; }
     public string SlugUrl { get; set; } = string.Empty;
     public string SlugLocale { get; set; } = string.Empty;
-
-    // Retail pricing
-    public decimal RetailPrice { get; set; }
-    public decimal RetailPriceVat { get; set; }
-    public string RetailCurrencyCode { get; set; } = "EUR";
 
     public DateTime Updated { get; set; }
 }

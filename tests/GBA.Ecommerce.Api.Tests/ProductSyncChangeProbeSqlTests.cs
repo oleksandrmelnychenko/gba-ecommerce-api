@@ -21,25 +21,7 @@ SELECT pon.ProductID FROM OriginalNumber on_ INNER JOIN ProductOriginalNumber po
 UNION
 SELECT pa.ProductID FROM ProductAvailability pa INNER JOIN Product p ON p.ID = pa.ProductID AND p.Deleted = 0 WHERE pa.Updated > @Since
 UNION
-SELECT pp.ProductID FROM ProductPricing pp INNER JOIN Product p ON p.ID = pp.ProductID AND p.Deleted = 0 WHERE pp.Updated > @Since OR pp.Created > @Since
-UNION
-SELECT ppg.ProductID FROM ProductProductGroup ppg INNER JOIN Product p ON p.ID = ppg.ProductID AND p.Deleted = 0 WHERE ppg.Updated > @Since OR ppg.Created > @Since
-UNION
 SELECT ps.ProductID FROM ProductSlug ps INNER JOIN Product p ON p.ID = ps.ProductID AND p.Deleted = 0 WHERE ps.Updated > @Since OR ps.Created > @Since";
-
-    private const string LegacyHasGlobalRetailDependencyChangesSql = @"
-SELECT CAST(CASE
-    WHEN EXISTS (
-        SELECT 1
-        FROM PricingProductGroupDiscount
-        WHERE Updated > @Since OR Created > @Since
-    ) OR EXISTS (
-        SELECT 1
-        FROM ProductGroupDiscount
-        WHERE Updated > @Since OR Created > @Since
-    )
-    THEN 1 ELSE 0
-END AS bit)";
 
     private static readonly XNamespace Showplan = "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
 
@@ -89,9 +71,6 @@ END AS bit)";
             Assert.Equal(legacy.Length, legacy.Distinct().Count());
             Assert.Equal(current.Length, current.Distinct().Count());
             Assert.Equal(legacy.OrderBy(id => id), current.OrderBy(id => id));
-            Assert.Equal(
-                db.QuerySingle<bool>(LegacyHasGlobalRetailDependencyChangesSql, new { Since = since }),
-                db.QuerySingle<bool>(ProductSyncRepository.HasGlobalRetailDependencyChangesSql, new { Since = since }));
             distinctSizes.Add(legacy.Length);
             compared++;
         }
@@ -105,13 +84,10 @@ END AS bit)";
     public async Task The_repository_change_set_matches_the_legacy_change_set() {
         ProductSyncRepository repository = new(() => new SqlConnection(connectionString));
         using SqlConnection db = Open();
-        int withDependencies = 0;
+        int nonEmpty = 0;
         foreach (DateTime since in BoundarySinces().Where((_, index) => index % 3 == 0)) {
             HashSet<long> expected = [.. db.Query<long>(LegacyDirectChangedProductIdsSql, new { Since = since })];
-            if (db.QuerySingle<bool>(LegacyHasGlobalRetailDependencyChangesSql, new { Since = since })) {
-                expected.UnionWith(db.Query<long>(ProductSyncRepository.GlobalRetailDependencyProductIdsSql, new { Since = since }));
-                withDependencies++;
-            }
+            if (expected.Count > 0) nonEmpty++;
 
             List<long> actual = await repository.GetChangedProductIdsAsync(since);
 
@@ -119,7 +95,37 @@ END AS bit)";
             Assert.Equal(expected.OrderBy(id => id), actual.OrderBy(id => id));
         }
 
-        Assert.True(withDependencies > 0);
+        Assert.True(nonEmpty > 0);
+    }
+
+    [ProductSyncSqlFact]
+    public async Task The_price_fingerprint_changes_exactly_when_a_price_input_changes_inside_the_window() {
+        ProductSyncRepository repository = new(() => new SqlConnection(connectionString));
+        DateTime since = new(2031, 1, 1);
+        using SqlConnection db = Open();
+
+        string quiet = await repository.GetPriceChangeFingerprintAsync(since);
+        db.Execute("INSERT dbo.ProductPricing(ID, ProductID, PricingID, Deleted, Updated, Created) VALUES (910001, 1, 1, 0, '2031-06-01', '2020-01-01')");
+        string priceStamped = await repository.GetPriceChangeFingerprintAsync(since);
+        string priceStampedAgain = await repository.GetPriceChangeFingerprintAsync(since);
+        db.Execute("UPDATE dbo.ProductPricing SET Updated = '2031-06-02' WHERE ID = 910001");
+        string priceRestamped = await repository.GetPriceChangeFingerprintAsync(since);
+        db.Execute("INSERT dbo.ProductGroupDiscount(ID, ClientAgreementID, ProductGroupID, Deleted, Updated, Created) VALUES (910001, 1, 1, 0, NULL, '2031-06-03')");
+        string discountCreated = await repository.GetPriceChangeFingerprintAsync(since);
+        db.Execute("UPDATE dbo.Pricing SET CalculatedExtraCharge = CalculatedExtraCharge + 1 WHERE ID = 1");
+        string markupChanged = await repository.GetPriceChangeFingerprintAsync(since);
+        db.Execute("INSERT dbo.ProductAvailability(ID, ProductID, StorageID, Deleted, Updated, Created) VALUES (910001, 1, 1, 0, '2031-06-04', '2031-06-04')");
+        string stockStamped = await repository.GetPriceChangeFingerprintAsync(since);
+        string laterWindow = await repository.GetPriceChangeFingerprintAsync(new DateTime(2032, 1, 1));
+
+        Assert.StartsWith("0:0#", quiet, StringComparison.Ordinal);
+        Assert.StartsWith("1:", priceStamped, StringComparison.Ordinal);
+        Assert.Equal(priceStamped, priceStampedAgain);
+        Assert.NotEqual(priceStamped, priceRestamped);
+        Assert.StartsWith("2:", discountCreated, StringComparison.Ordinal);
+        Assert.NotEqual(discountCreated, markupChanged);
+        Assert.Equal(markupChanged, stockStamped);
+        Assert.StartsWith("0:0#", laterWindow, StringComparison.Ordinal);
     }
 
     [ProductSyncSqlFact]
@@ -130,7 +136,7 @@ END AS bit)";
                 (900001, 1, '2030-01-01T00:00:00.0000001', '2030-01-01'),
                 (900002, 0, NULL, NULL),
                 (900003, 0, '2001-01-01', '2001-01-01');
-            INSERT dbo.ProductPricing(ID, ProductID, PricingID, Deleted, Updated, Created) VALUES
+            INSERT dbo.ProductOriginalNumber(ID, ProductID, OriginalNumberID, Deleted, Updated, Created) VALUES
                 (900001, 900001, 1, 0, '2030-01-01T00:00:00.0000001', NULL),
                 (900002, 900002, 1, 1, NULL, '2030-01-01T00:00:00.0000001'),
                 (900003, 999999, 1, 0, '2030-01-01T00:00:00.0000001', NULL),
@@ -156,8 +162,7 @@ END AS bit)";
 
         foreach (string index in new[] {
                      "IX_Product_Updated", "IX_ProductOriginalNumber_Updated", "IX_ProductOriginalNumber_Created",
-                     "IX_OriginalNumber_Updated", "IX_ProductAvailability_Updated", "IX_ProductPricing_Updated",
-                     "IX_ProductPricing_Created", "IX_ProductProductGroup_Updated", "IX_ProductProductGroup_Created",
+                     "IX_OriginalNumber_Updated", "IX_ProductAvailability_Updated",
                      "IX_ProductSlug_Updated", "IX_ProductSlug_Created"
                  }) {
             Assert.Contains(paths, path => path.Index == $"[{index}]" && path.Operator == "Index Seek");
@@ -169,8 +174,10 @@ END AS bit)";
             relOp => (string?)relOp.Attribute("PhysicalOp") == "Parallelism");
         Assert.Contains("NonParallelPlanReason=\"MaxDOPSetToOne\"", plan, StringComparison.Ordinal);
 
-        string gate = EstimatedPlan(db, $"DECLARE @Since datetime = '2026-10-19T12:00:00';\n{ProductSyncRepository.HasGlobalRetailDependencyChangesSql}");
-        Assert.All(AccessPaths(gate), path => Assert.Equal("Index Seek", path.Operator));
+        string prices = EstimatedPlan(db, $"DECLARE @Since datetime = '2026-10-19T12:00:00';\n{ProductSyncRepository.PriceChangeFingerprintSql}");
+        Assert.All(
+            AccessPaths(prices).Where(path => path.Table != "[Pricing]"),
+            path => Assert.Equal("Index Seek", path.Operator));
     }
 
     [ProductSyncSqlFact]
@@ -317,6 +324,8 @@ END AS bit)";
         CREATE TABLE dbo.Client(ID bigint NOT NULL CONSTRAINT PK_Client PRIMARY KEY, IsForRetail bit NOT NULL, Deleted bit NOT NULL);
         CREATE TABLE dbo.ClientAgreement(ID bigint NOT NULL CONSTRAINT PK_ClientAgreement PRIMARY KEY, ClientID bigint NULL, Deleted bit NOT NULL);
         CREATE TABLE dbo.ProductGroupDiscount(ID bigint NOT NULL CONSTRAINT PK_ProductGroupDiscount PRIMARY KEY, ClientAgreementID bigint NULL, ProductGroupID bigint NULL, Deleted bit NOT NULL, Updated datetime2 NULL, Created datetime2 NULL);
+        CREATE TABLE dbo.Pricing(ID bigint NOT NULL CONSTRAINT PK_Pricing PRIMARY KEY, BasePricingID bigint NULL, ExtraCharge float NULL, CalculatedExtraCharge money NULL, Deleted bit NOT NULL);
+        INSERT dbo.Pricing(ID, BasePricingID, ExtraCharge, CalculatedExtraCharge, Deleted) VALUES (1, NULL, 0, 0, 0), (2, 1, 10, 10, 0);
         """;
 
     private const string IndexSql = """

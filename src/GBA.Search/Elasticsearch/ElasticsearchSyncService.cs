@@ -806,9 +806,6 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
             SlugNetUid = data.SlugNetUid.ToString(),
             SlugUrl = data.SlugUrl ?? "",
             SlugLocale = data.SlugLocale ?? "",
-            RetailPrice = data.RetailPrice,
-            RetailPriceVat = data.RetailPriceVat,
-            RetailCurrencyCode = data.RetailCurrencyCode ?? "EUR",
             UpdatedAt = data.Updated
         };
     }

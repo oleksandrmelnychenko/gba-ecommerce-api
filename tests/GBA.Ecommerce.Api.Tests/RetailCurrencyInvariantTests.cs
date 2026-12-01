@@ -28,15 +28,15 @@ public sealed class RetailCurrencyInvariantTests {
             "src/GBA.Search/Sync/ProductSyncRepository.cs"));
 
         Assert.DoesNotContain("c.Code = 'EUR'", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("'EUR'", source, StringComparison.Ordinal);
         Assert.Equal(
-            4,
+            1,
             CountOccurrences(
                 source,
                 "ORDER BY s.RetailPriority, s.ID, a.IsSelected DESC, ca.ID"));
-        Assert.Equal(4, CountOccurrences(source, "AND a.IsActive = 1"));
-        Assert.Equal(
-            3,
-            CountOccurrences(source, "'EUR' AS RetailCurrencyCode"));
+        Assert.Equal(1, CountOccurrences(source, "AND a.IsActive = 1"));
+        Assert.Equal(1, CountOccurrences(source, "AND client.IsForRetail = 1"));
+        Assert.Equal(3, CountOccurrences(source, "+ RetailConfigurationCte"));
         Assert.Contains("RetailConfigurationSignatureSql", source, StringComparison.Ordinal);
     }
 

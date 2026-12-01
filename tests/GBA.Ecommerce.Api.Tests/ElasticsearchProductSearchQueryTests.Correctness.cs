@@ -219,6 +219,19 @@ public sealed partial class ElasticsearchProductSearchQueryTests {
     }
 
     [Fact]
+    public async Task Search_requests_do_not_fetch_retail_price_fields() {
+        CaptureSearchHandler handler = new();
+        ElasticsearchProductSearchService service = CreateService(handler);
+
+        await service.SearchWithDocsAsync("амортизатор");
+
+        using JsonDocument request = JsonDocument.Parse(handler.RequestJson!);
+        Assert.DoesNotContain(
+            request.RootElement.GetProperty("_source").EnumerateArray().Select(field => field.GetString()!),
+            field => field.StartsWith("retail", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
     public async Task Every_search_request_carries_a_five_second_timeout() {
         SequencedSearchHandler handler = new(0, 0);
         ElasticsearchProductSearchService service = CreateService(handler);

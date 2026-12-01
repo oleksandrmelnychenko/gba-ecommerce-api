@@ -64,10 +64,5 @@ public sealed class ProductSearchDocument {
     public string SlugUrl { get; set; } = string.Empty;
     public string SlugLocale { get; set; } = string.Empty;
 
-    // Retail pricing (for anonymous users)
-    public decimal RetailPrice { get; set; }
-    public decimal RetailPriceVat { get; set; }
-    public string RetailCurrencyCode { get; set; } = "EUR";
-
     public long UpdatedAt { get; set; }
 }

@@ -984,13 +984,44 @@ public sealed partial class ElasticsearchSyncSafetyTests {
     }
 
     [Fact]
-    public void RetailConfigurationSignature_HashesTheValuesTheProjectionUses() {
+    public void RetailConfigurationSignature_HashesOnlyTheRetailStorageTheStockBucketsUse() {
         string sql = ProductSyncRepository.RetailConfigurationSignatureSql;
 
         Assert.Contains("HASHBYTES('SHA2_256'", sql, StringComparison.Ordinal);
         Assert.Contains("ORDER BY s.RetailPriority, s.ID, a.IsSelected DESC, ca.ID", sql, StringComparison.Ordinal);
-        Assert.Contains("CalculatedExtraCharge", sql, StringComparison.Ordinal);
+        Assert.Contains(
+            "CONCAT(rc.StorageId, '|', rc.StorageLocale, '|', rc.StorageForDefective, '|', rc.StorageForVatProducts)",
+            sql,
+            StringComparison.Ordinal);
+        Assert.DoesNotContain("Pricing", sql, StringComparison.Ordinal);
+        Assert.DoesNotContain("ExtraCharge", sql, StringComparison.Ordinal);
+        Assert.DoesNotContain("CurrencyCode", sql, StringComparison.Ordinal);
         Assert.DoesNotContain("Updated", sql, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task IncrementalSync_Documents_CarryNoRetailPriceFields() {
+        TestProductSyncRepository repository = new() {
+            LiveIds = [42],
+            GetChangedProductIds = _ => Task.FromResult(new List<long> { 42 }),
+            GetProductsByIds = ids => Task.FromResult(ids.Select(CreateProduct).ToList())
+        };
+        SuccessfulElasticsearchHandler handler = new();
+        ElasticsearchSyncService service = CreateSyncService(
+            repository,
+            SyncedState(repository),
+            new TestSearchCacheInvalidator(),
+            new CollectingLogger<ElasticsearchSyncService>(),
+            maxRetries: 0,
+            handler,
+            new TestElasticsearchIndexService { IndexedIds = [42] });
+
+        SyncResult result = await service.IncrementalSyncAsync();
+
+        Assert.True(result.Success, result.Error);
+        string bulk = Assert.Single(handler.BulkBodies);
+        Assert.DoesNotContain("retail", bulk, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("price", bulk, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]

@@ -483,10 +483,6 @@ public sealed class ElasticsearchIndexService : IElasticsearchIndexService {
                     slugUrl = new { type = "keyword" },
                     slugLocale = new { type = "keyword" },
 
-                    retailPrice = new { type = "float" },
-                    retailPriceVat = new { type = "float" },
-                    retailCurrencyCode = new { type = "keyword" },
-
                     updatedAt = new { type = "date" }
                 }
             }
