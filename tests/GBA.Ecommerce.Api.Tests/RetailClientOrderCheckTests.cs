@@ -124,7 +124,7 @@ public sealed class RetailClientOrderCheckTests {
             JsonSerializer.Deserialize<List<OrderItem>>(resultClient.ShoppingCartJson)!;
         OrderItem remainingItem = Assert.Single(remainingItems);
         Assert.Equal(11, remainingItem.Product.Id);
-        Assert.Contains("MISSING", unavailableInfo, StringComparison.Ordinal);
+        Assert.Equal("Продукт MISSING відсутній на складі;", unavailableInfo);
         retailClientRepository.Verify(repository => repository.Update(client), Times.Once);
     }
 

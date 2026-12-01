@@ -200,7 +200,7 @@ public sealed class ClientService : IClientService {
                     notHaveOrderItems.Add(orderItem);
             }
 
-            foreach (OrderItem orderItem in notHaveOrderItems) notHaveOrderItemsInfo += $"������� {orderItem.Product.VendorCode} �������� �� �����;";
+            foreach (OrderItem orderItem in notHaveOrderItems) notHaveOrderItemsInfo += $"Продукт {orderItem.Product.VendorCode} відсутній на складі;";
 
             client.ShoppingCartJson = JsonSerializer.Serialize(anyOrderItems);
 

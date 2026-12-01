@@ -176,6 +176,74 @@ public sealed class ClientAgreementServiceTests {
             Times.Once);
     }
 
+    [Fact]
+    public async Task A_web_sign_up_agreement_gets_its_ukrainian_name() {
+        Client retailClient = new() { NetUid = Guid.NewGuid() };
+        Agreement stored = null!;
+
+        Mock<IDbConnection> connection = new();
+        Mock<IDbConnectionFactory> connectionFactory = new();
+        connectionFactory
+            .Setup(factory => factory.NewSqlConnection())
+            .Returns(connection.Object);
+
+        Mock<IStorageRepository> storageRepository = new();
+        storageRepository
+            .Setup(repository => repository.GetWithHighestPriority(null))
+            .Returns(new GBA.Domain.Entities.Storage { OrganizationId = 7, ForVatProducts = false });
+        Mock<IStorageRepositoryFactory> storageFactory = new();
+        storageFactory
+            .Setup(factory => factory.NewStorageRepository(connection.Object))
+            .Returns(storageRepository.Object);
+
+        Mock<IClientRepository> clientRepository = new();
+        clientRepository
+            .Setup(repository => repository.GetRetailClient())
+            .Returns(retailClient);
+        Mock<IClientAgreementRepository> clientAgreementRepository = new();
+        clientAgreementRepository
+            .Setup(repository => repository.GetByClientNetIdWithOrWithoutVat(retailClient.NetUid, 7, false))
+            .Returns(new ClientAgreement {
+                Agreement = new Agreement {
+                    Name = "Retail template",
+                    Organization = new GBA.Domain.Entities.Organization { Id = 7, Code = "FX" }
+                }
+            });
+        Mock<IClientRepositoriesFactory> clientRepositoriesFactory = new();
+        clientRepositoriesFactory
+            .Setup(factory => factory.NewClientRepository(connection.Object))
+            .Returns(clientRepository.Object);
+        clientRepositoriesFactory
+            .Setup(factory => factory.NewClientAgreementRepository(connection.Object))
+            .Returns(clientAgreementRepository.Object);
+
+        Mock<IAgreementRepository> agreementRepository = new();
+        agreementRepository
+            .Setup(repository => repository.Add(It.IsAny<Agreement>()))
+            .Callback<Agreement>(agreement => stored = agreement)
+            .Returns(99);
+        Mock<IAgreementRepositoriesFactory> agreementRepositoriesFactory = new();
+        agreementRepositoriesFactory
+            .Setup(factory => factory.NewAgreementRepository(connection.Object))
+            .Returns(agreementRepository.Object);
+
+        ClientAgreementService service = new(
+            connectionFactory.Object,
+            clientRepositoriesFactory.Object,
+            Mock.Of<IOrganizationRepositoriesFactory>(),
+            Mock.Of<ICurrencyRepositoriesFactory>(),
+            Mock.Of<IPricingRepositoriesFactory>(),
+            agreementRepositoriesFactory.Object,
+            storageFactory.Object,
+            Mock.Of<ILogger<ClientAgreementService>>());
+
+        await service.AddDefaultAgreementForClient(new Client { Id = 5 }, false);
+
+        Assert.Equal("Договір Concord", stored.Name);
+        Assert.Equal("FX00001", stored.Number);
+    }
+
+
     private static ClientAgreementService CreateService(
         IDbConnectionFactory connectionFactory,
         IClientRepositoriesFactory clientRepositoriesFactory,

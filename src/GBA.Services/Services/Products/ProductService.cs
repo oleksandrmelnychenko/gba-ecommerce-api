@@ -33,7 +33,7 @@ using GBA.Services.Services.Products.Contracts;
 namespace GBA.Services.Services.Products;
 
 public sealed class ProductService : IProductService {
-    private static readonly Regex SpecialCharactersReplace = new("[$&+,:;=?@#|/\\\\'\"�<>. ^*()%!\\-]", RegexOptions.Compiled);
+    private static readonly Regex SpecialCharactersReplace = new("[$&+,:;=?@#|/\\\\'\"’<>. ^*()%!\\-]", RegexOptions.Compiled);
     private readonly IAgreementRepositoriesFactory _agreementRepositoriesFactory;
 
     private readonly IClientRepositoriesFactory _clientRepositoriesFactory;
@@ -709,7 +709,7 @@ public sealed class ProductService : IProductService {
                 queryBuilder.AppendLine("        [Product].Deleted = 0 ");
                 queryBuilder.AppendLine("), ");
 
-                //��� �� ���� �� ���� ���� ��
+                //тут має бути ще один блок іф
                 if (concreteValues.Length > 1) {
                     string lastProductsStageName = "[SearchStage_Zero] ";
                     string lastOriginalNumbersStageName = string.Empty;

@@ -66,7 +66,7 @@ public sealed class ClientAgreementService : IClientAgreementService {
             Agreement defaultAgreement = retailClientAgreement.Agreement;
             defaultAgreement.Id = 0;
             defaultAgreement.NetUid = Guid.Empty;
-            defaultAgreement.Name = "������ Concord";
+            defaultAgreement.Name = "Договір Concord";
             defaultAgreement.IsSelected = true;
             defaultAgreement.Created = DateTime.Now;
             defaultAgreement.Updated = DateTime.Now;
@@ -112,7 +112,7 @@ public sealed class ClientAgreementService : IClientAgreementService {
             //     IsDefault = true,
             //     PrePaymentPercentages = 100,
             //     IsAccounting = true,
-            //     Name = $"������ {CultureInfo.CurrentCulture.TwoLetterISOLanguageName}",
+            //     Name = $"Договір {CultureInfo.CurrentCulture.TwoLetterISOLanguageName}",
             //     IsControlNumberDaysDebt = true,
             //     IsManagementAccounting = true,
             //     WithVATAccounting = isLocalPayment,
