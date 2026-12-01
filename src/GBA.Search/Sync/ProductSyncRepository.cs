@@ -705,7 +705,8 @@ SELECT
     on_.Number
 FROM (SELECT DISTINCT CAST([value] AS bigint) AS ID FROM OPENJSON(@IdsJson)) ids
 INNER JOIN ProductOriginalNumber pon ON pon.ProductID = ids.ID AND pon.Deleted = 0
-INNER JOIN OriginalNumber on_ ON on_.ID = pon.OriginalNumberID";
+INNER JOIN OriginalNumber on_ ON on_.ID = pon.OriginalNumberID
+ORDER BY pon.ProductID, pon.ID";
 
     public async Task<Dictionary<long, List<string>>> GetOriginalNumbersForProductsAsync(IEnumerable<long> productIds) {
         string idsJson = SerializeIds(productIds);

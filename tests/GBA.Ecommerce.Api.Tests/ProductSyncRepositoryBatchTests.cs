@@ -10,6 +10,14 @@ public sealed class ProductSyncRepositoryBatchTests {
     }
 
     [Fact]
+    public void Original_numbers_are_read_in_a_stable_order_so_unchanged_documents_compare_equal() {
+        Assert.EndsWith(
+            "ORDER BY pon.ProductID, pon.ID",
+            ProductSyncRepository.OriginalNumbersByProductIdsSql,
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Product_ids_are_read_from_a_single_json_parameter() {
         foreach (string sql in new[] {
                      ProductSyncRepository.ProductsByIdsSql,
