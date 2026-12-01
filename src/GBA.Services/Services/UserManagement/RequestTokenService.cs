@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Data;
+using System.Data.Common;
 using System.Globalization;
+using System.IO;
 using System.IdentityModel.Tokens.Jwt;
 using System.Linq;
 using System.Security.Claims;
@@ -88,7 +90,7 @@ public sealed class RequestTokenService : IRequestTokenService {
             if (rotatedToken == null) throw new Exception("Refresh token invalid");
 
             return new Tuple<bool, string, CompleteAccessToken>(true, string.Empty, rotatedToken);
-        } catch (Exception) {
+        } catch (Exception exception) when (!IsInfrastructureFailure(exception)) {
             return new Tuple<bool, string, CompleteAccessToken>(false, "Refresh token invalid", null);
         }
     }
@@ -161,9 +163,18 @@ public sealed class RequestTokenService : IRequestTokenService {
                     )
                 );
             }
-        } catch (Exception) {
+        } catch (Exception exception) when (!IsInfrastructureFailure(exception)) {
             return new Tuple<bool, string, CompleteAccessToken>(false, _localizer[SharedResourceNames.INVALID_CREDENTIALS], null);
         }
+    }
+
+    private static bool IsInfrastructureFailure(Exception exception) {
+        for (Exception current = exception; current != null; current = current.InnerException)
+            if (current is DbException or TimeoutException or IOException ||
+                (current is InvalidOperationException && current.Source == "Microsoft.Data.SqlClient"))
+                return true;
+
+        return false;
     }
 
     private static IEnumerable<string> BuildMobileNumberCandidates(string userName) {

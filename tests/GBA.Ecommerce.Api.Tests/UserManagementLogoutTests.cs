@@ -41,6 +41,31 @@ public sealed class UserManagementLogoutTests {
         Assert.DoesNotContain("identity store unavailable", body.Message, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task Identity_store_failure_during_login_or_refresh_returns_service_unavailable() {
+        Mock<IRequestTokenService> tokens = new();
+        tokens.Setup(service => service.RequestToken("buyer", "password"))
+            .ThrowsAsync(new TimeoutException("identity store unavailable"));
+        tokens.Setup(service => service.RefreshToken("refresh-token"))
+            .ThrowsAsync(new TimeoutException("identity store unavailable"));
+        UserManagementController controller = Controller(tokens.Object);
+
+        IActionResult[] results = {
+            await controller.GetTokenPostAsync(
+                new UserManagementController.LoginRequest { Username = "buyer", Password = "password" }),
+            await controller.RefreshTokenAsync(
+                new UserManagementController.RefreshTokenRequest { Token = "refresh-token" })
+        };
+
+        foreach (IActionResult result in results) {
+            ObjectResult response = Assert.IsType<ObjectResult>(result);
+            Assert.Equal((int)HttpStatusCode.ServiceUnavailable, response.StatusCode);
+            IWebResponse body = Assert.IsAssignableFrom<IWebResponse>(response.Value);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, body.StatusCode);
+            Assert.DoesNotContain("identity store unavailable", body.Message, StringComparison.Ordinal);
+        }
+    }
+
     private static UserManagementController Controller(IRequestTokenService tokens) => new(
         new ResponseFactory(),
         Mock.Of<ISignUpService>(),

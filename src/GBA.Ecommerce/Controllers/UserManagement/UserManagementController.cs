@@ -198,7 +198,18 @@ public sealed class UserManagementController(
     }
 
     private async Task<IActionResult> RequestTokenAsync(string username, string password) {
-        Tuple<bool, string, CompleteAccessToken> result = await requestTokenService.RequestToken(username, password);
+        Tuple<bool, string, CompleteAccessToken> result;
+
+        try {
+            result = await requestTokenService.RequestToken(username, password);
+        } catch (Exception exc) {
+            Logger.Error(exc, "Shop login could not reach the identity store.");
+            return StatusCode(
+                (int)HttpStatusCode.ServiceUnavailable,
+                ErrorResponseBody(
+                    "Sign-in is temporarily unavailable. Please retry.",
+                    HttpStatusCode.ServiceUnavailable));
+        }
 
         if (!result.Item1) return BadRequest(ErrorResponseBody(result.Item2, HttpStatusCode.BadRequest));
 
@@ -206,7 +217,18 @@ public sealed class UserManagementController(
     }
 
     private async Task<IActionResult> RefreshTokenCoreAsync(string token) {
-        Tuple<bool, string, CompleteAccessToken> result = await requestTokenService.RefreshToken(token);
+        Tuple<bool, string, CompleteAccessToken> result;
+
+        try {
+            result = await requestTokenService.RefreshToken(token);
+        } catch (Exception exc) {
+            Logger.Error(exc, "Shop token refresh could not reach the identity store.");
+            return StatusCode(
+                (int)HttpStatusCode.ServiceUnavailable,
+                ErrorResponseBody(
+                    "The session could not be refreshed right now. Please retry.",
+                    HttpStatusCode.ServiceUnavailable));
+        }
 
         if (!result.Item1) return BadRequest(ErrorResponseBody(result.Item2, HttpStatusCode.BadRequest));
 

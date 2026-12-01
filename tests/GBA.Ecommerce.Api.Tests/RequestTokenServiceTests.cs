@@ -126,6 +126,64 @@ public sealed class RequestTokenServiceTests {
             Times.Once);
     }
 
+    [Fact]
+    public async Task A_database_failure_during_login_is_not_reported_as_invalid_credentials() {
+        TestContext context = CreateContext();
+        context.IdentityRepository
+            .Setup(repository => repository.GetUserName(_login))
+            .ThrowsAsync(TestSqlExceptions.Create(-2));
+
+        await Assert.ThrowsAnyAsync<System.Data.Common.DbException>(() =>
+            context.Service.RequestToken(_login, _password));
+    }
+
+    [Fact]
+    public async Task A_database_failure_during_refresh_is_not_reported_as_an_invalid_refresh_token() {
+        TestContext context = CreateContext();
+        UserIdentity identity = CreateClientIdentity();
+        context.IdentityRepository
+            .Setup(repository => repository.GetUserName(_login))
+            .ReturnsAsync(identity);
+        context.IdentityRepository
+            .Setup(repository => repository.AuthAndGetClaimsIdentity(identity, _password))
+            .ReturnsAsync(SuccessfulIdentity(identity));
+        context.ClientRepository
+            .Setup(repository => repository.GetByNetIdWithRoleAndType(identity.NetId))
+            .Returns(new Client { NetUid = identity.NetId });
+        string refreshToken = (await context.Service.RequestToken(_login, _password)).Item3.RefreshToken;
+        context.UserTokenRepository
+            .Setup(repository => repository.GetByUserId(identity.Id))
+            .Throws(new TimeoutException("identity store timeout"));
+
+        await Assert.ThrowsAsync<TimeoutException>(() => context.Service.RefreshToken(refreshToken));
+    }
+
+    [Fact]
+    public async Task An_unreadable_or_unknown_refresh_token_is_still_answered_as_invalid() {
+        TestContext context = CreateContext();
+        UserIdentity identity = CreateClientIdentity();
+        context.IdentityRepository
+            .Setup(repository => repository.GetUserName(_login))
+            .ReturnsAsync(identity);
+        context.IdentityRepository
+            .Setup(repository => repository.AuthAndGetClaimsIdentity(identity, _password))
+            .ReturnsAsync(SuccessfulIdentity(identity));
+        context.ClientRepository
+            .Setup(repository => repository.GetByNetIdWithRoleAndType(identity.NetId))
+            .Returns(new Client { NetUid = identity.NetId });
+        string refreshToken = (await context.Service.RequestToken(_login, _password)).Item3.RefreshToken;
+
+        Tuple<bool, string, GBA.Common.IdentityConfiguration.Entities.CompleteAccessToken> unreadable =
+            await context.Service.RefreshToken("not-a-refresh-token");
+        Tuple<bool, string, GBA.Common.IdentityConfiguration.Entities.CompleteAccessToken> unknown =
+            await context.Service.RefreshToken(refreshToken);
+
+        Assert.False(unreadable.Item1);
+        Assert.Equal("Refresh token invalid", unreadable.Item2);
+        Assert.False(unknown.Item1);
+        Assert.Equal("Refresh token invalid", unknown.Item2);
+    }
+
     private static TestContext CreateContext() {
         SecuritySettings.Initialize(new SecuritySettings {
             JwtKey = new string('k', 64),
@@ -168,7 +226,7 @@ public sealed class RequestTokenServiceTests {
             connectionFactory.Object,
             Mock.Of<IStringLocalizer<SharedResource>>());
 
-        return new TestContext(service, identityRepository, clientRepository);
+        return new TestContext(service, identityRepository, clientRepository, userTokenRepository);
     }
 
     private static UserIdentity CreateClientIdentity(Guid? netId = null) {
@@ -207,5 +265,6 @@ public sealed class RequestTokenServiceTests {
     private sealed record TestContext(
         RequestTokenService Service,
         Mock<IIdentityRepository> IdentityRepository,
-        Mock<IClientRepository> ClientRepository);
+        Mock<IClientRepository> ClientRepository,
+        Mock<IUserTokenRepository> UserTokenRepository);
 }
