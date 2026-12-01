@@ -39,6 +39,8 @@ public interface IProductSyncRepository {
     Task<string> GetRetailConfigurationSignatureAsync();
 
     Task<DateTime?> GetOldestActiveWriteTransactionBeginUtcAsync(CancellationToken ct = default);
+
+    Task<string> GetPriceChangeFingerprintAsync(DateTime since);
 }
 
 /// <summary>
@@ -163,6 +165,34 @@ SELECT CONCAT(
 FROM sys.databases d
 LEFT JOIN sys.database_recovery_status drs ON drs.database_id = d.database_id
 WHERE d.database_id = DB_ID()";
+
+    internal const string PriceChangeFingerprintSql = @"
+SELECT CONCAT(
+    (SELECT CONCAT(COUNT_BIG(*), ':', ISNULL(CHECKSUM_AGG(CHECKSUM(changed.Source, changed.ID, changed.Stamp)), 0))
+     FROM (
+        SELECT 1 AS Source, ID, Updated AS Stamp FROM Product WHERE Updated > @Since
+        UNION ALL SELECT 2, ID, Updated FROM ProductPricing WHERE Updated > @Since
+        UNION ALL SELECT 3, ID, Created FROM ProductPricing WHERE Created > @Since
+        UNION ALL SELECT 4, ID, Updated FROM ProductProductGroup WHERE Updated > @Since
+        UNION ALL SELECT 5, ID, Created FROM ProductProductGroup WHERE Created > @Since
+        UNION ALL SELECT 6, ID, Updated FROM PricingProductGroupDiscount WHERE Updated > @Since
+        UNION ALL SELECT 7, ID, Created FROM PricingProductGroupDiscount WHERE Created > @Since
+        UNION ALL SELECT 8, ID, Updated FROM ProductGroupDiscount WHERE Updated > @Since
+        UNION ALL SELECT 9, ID, Created FROM ProductGroupDiscount WHERE Created > @Since
+     ) AS changed),
+    '#',
+    (SELECT ISNULL(CHECKSUM_AGG(CHECKSUM(pr.ID, pr.BasePricingID, pr.ExtraCharge, pr.CalculatedExtraCharge, pr.Deleted)), 0) FROM Pricing pr))
+OPTION (MAXDOP 1, OPTIMIZE FOR (@Since = '9999-12-31T23:59:59.997'))";
+
+    public async Task<string> GetPriceChangeFingerprintAsync(DateTime since) {
+        using IDbConnection connection = connectionFactory();
+        connection.Open();
+        string? fingerprint = await connection.ExecuteScalarAsync<string>(
+            PriceChangeFingerprintSql,
+            new { Since = since },
+            commandTimeout: 60);
+        return fingerprint ?? string.Empty;
+    }
 
     internal const string OldestActiveWriteTransactionSql = @"
 SELECT MIN(DATEADD(MINUTE, -DATEPART(TZOFFSET, SYSDATETIMEOFFSET()), at.transaction_begin_time))

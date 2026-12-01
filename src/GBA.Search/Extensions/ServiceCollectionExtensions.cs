@@ -26,6 +26,7 @@ public static class ServiceCollectionExtensions {
             configuration.GetSection(SyncSettings.SectionName));
 
         services.TryAddSingleton<ISearchCacheInvalidator, NoOpSearchCacheInvalidator>();
+        services.TryAddSingleton<ISearchPriceCacheInvalidator, NoOpSearchPriceCacheInvalidator>();
         services.AddSingleton<SearchTextProcessor>();
 
         services.AddSingleton(connectionFactory);

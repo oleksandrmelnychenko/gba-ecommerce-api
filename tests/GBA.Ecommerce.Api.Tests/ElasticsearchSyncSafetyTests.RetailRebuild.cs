@@ -37,7 +37,7 @@ public sealed partial class ElasticsearchSyncSafetyTests {
         Assert.Equal(0, repository.LiveIdCalls);
         Assert.Equal("retail-a", state.RetailSignature);
 
-        ElasticsearchSyncService.ResetForcedRebuildBackoff();
+        ElasticsearchSyncService.ResetProcessState();
         index.CreateSucceeds = true;
 
         SyncResult rebuilt = await service.IncrementalSyncAsync();

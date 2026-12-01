@@ -24,7 +24,7 @@ namespace GBA.Ecommerce.Api.Tests;
 
 public sealed partial class ElasticsearchSyncSafetyTests {
     public ElasticsearchSyncSafetyTests() {
-        ElasticsearchSyncService.ResetForcedRebuildBackoff();
+        ElasticsearchSyncService.ResetProcessState();
     }
 
     [Theory]
@@ -447,12 +447,15 @@ public sealed partial class ElasticsearchSyncSafetyTests {
         };
         TestSearchCacheInvalidator cache = new() { FailuresRemaining = 1 };
         CollectingLogger<ElasticsearchSyncService> logger = new();
+        SuccessfulElasticsearchHandler handler = new();
+        handler.Seed(42);
         ElasticsearchSyncService service = CreateSyncService(
             repository,
             state,
             cache,
             logger,
-            maxRetries: 0);
+            maxRetries: 0,
+            handler);
 
         SyncResult first = await service.IncrementalSyncAsync();
         SyncResult second = await service.IncrementalSyncAsync();
@@ -756,24 +759,40 @@ public sealed partial class ElasticsearchSyncSafetyTests {
     }
 
     [Fact]
-    public void ValidateBulkResponse_AllowsIdempotentMissingDelete() {
+    public void ValidateBulkResponse_CountsOnlyDeletesThatRemovedADocument() {
         const string response = """
             {
-              "errors": true,
+              "errors": false,
               "items": [
-                { "delete": { "status": 200 } },
+                { "delete": { "status": 200, "result": "deleted" } },
                 { "delete": { "status": 404, "result": "not_found" } }
               ]
             }
             """;
 
-        int processed = ElasticsearchSyncService.ValidateBulkResponse(
+        int deleted = ElasticsearchSyncService.ValidateBulkResponse(
             response,
             "delete",
             2,
             allowNotFound: true);
 
-        Assert.Equal(2, processed);
+        Assert.Equal(1, deleted);
+    }
+
+    [Fact]
+    public void ValidateBulkResponse_CountsOnlyUpsertsThatChangedADocument() {
+        const string response = """
+            {
+              "errors": false,
+              "items": [
+                { "update": { "status": 201, "result": "created" } },
+                { "update": { "status": 200, "result": "updated" } },
+                { "update": { "status": 200, "result": "noop" } }
+              ]
+            }
+            """;
+
+        Assert.Equal(2, ElasticsearchSyncService.ValidateBulkResponse(response, "update", 3));
     }
 
     [Fact]
@@ -787,6 +806,7 @@ public sealed partial class ElasticsearchSyncSafetyTests {
             IndexedIds = [1, 2, 3, 10, 11]
         };
         SuccessfulElasticsearchHandler handler = new();
+        handler.Seed(1, 2, 3, 10, 11);
         TestSearchSyncStateStore state = new() {
             Watermark = DateTime.UtcNow.AddMinutes(-1),
             SourceFingerprint = repository.Fingerprint
@@ -1004,11 +1024,12 @@ public sealed partial class ElasticsearchSyncSafetyTests {
     }
 
     [Fact]
-    public void IndexActionLine_RequiresTheAliasOnlyForLiveWrites() {
-        string liveWrite = ElasticsearchSyncService.BuildIndexActionLine(7, "products", requireAlias: true);
+    public void ActionLines_UpsertThroughTheAliasAndIndexIntoTheRebuildTarget() {
+        string liveWrite = ElasticsearchSyncService.BuildUpsertActionLine(7, "products");
         string rebuildWrite = ElasticsearchSyncService.BuildIndexActionLine(7, "products_20261018030033714", requireAlias: false);
 
-        Assert.Contains("\"require_alias\":true", liveWrite);
+        Assert.Equal("{\"update\":{\"_index\":\"products\",\"_id\":7,\"require_alias\":true}}", liveWrite);
+        Assert.StartsWith("{\"index\":", rebuildWrite);
         Assert.DoesNotContain("require_alias", rebuildWrite);
     }
 
@@ -1094,6 +1115,7 @@ public sealed partial class ElasticsearchSyncSafetyTests {
             index ?? new TestElasticsearchIndexService { IndexedIds = repository.LiveIds },
             state,
             cache,
+            cache,
             logger);
     }
 
@@ -1170,6 +1192,14 @@ public sealed partial class ElasticsearchSyncSafetyTests {
 
         public Task<string> GetRetailConfigurationSignatureAsync() =>
             Task.FromResult(RetailSignature);
+
+        public string PriceFingerprint { get; set; } = "0:0#0";
+        public List<DateTime> PriceFingerprintReads { get; } = [];
+
+        public Task<string> GetPriceChangeFingerprintAsync(DateTime since) {
+            PriceFingerprintReads.Add(since);
+            return Task.FromResult(PriceFingerprint);
+        }
 
         public DateTime? OldestActiveWriteTransactionBeginUtc { get; set; }
         public Exception? OldestActiveWriteTransactionError { get; set; }
@@ -1263,9 +1293,23 @@ public sealed partial class ElasticsearchSyncSafetyTests {
         }
     }
 
-    private sealed class TestSearchCacheInvalidator : ISearchCacheInvalidator {
+    private sealed class TestSearchCacheInvalidator : ISearchCacheInvalidator, ISearchPriceCacheInvalidator {
         public int Calls { get; private set; }
         public int FailuresRemaining { get; set; }
+        public int PriceCalls { get; private set; }
+        public int PriceFailuresRemaining { get; set; }
+
+        public ValueTask InvalidatePricesAsync(CancellationToken cancellationToken) {
+            cancellationToken.ThrowIfCancellationRequested();
+            PriceCalls++;
+            if (PriceFailuresRemaining > 0) {
+                PriceFailuresRemaining--;
+                return ValueTask.FromException(
+                    new InvalidOperationException("price cache invalidation failed"));
+            }
+
+            return ValueTask.CompletedTask;
+        }
 
         public ValueTask InvalidateProductsAsync(
             CancellationToken cancellationToken) {
@@ -1343,6 +1387,12 @@ public sealed partial class ElasticsearchSyncSafetyTests {
         public int BulkCalls { get; private set; }
         public List<string> BulkBodies { get; } = [];
         public List<string> Requests { get; } = [];
+        public Dictionary<long, string> Documents { get; } = new();
+        public Dictionary<long, string> ItemErrors { get; } = new();
+
+        public void Seed(params long[] ids) {
+            foreach (long id in ids) Documents[id] = "{}";
+        }
 
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
@@ -1352,25 +1402,63 @@ public sealed partial class ElasticsearchSyncSafetyTests {
             bool isBulk = request.RequestUri?.AbsolutePath.EndsWith(
                 "/_bulk",
                 StringComparison.Ordinal) == true;
+            string responseBody = "{}";
             if (isBulk) {
                 BulkCalls++;
-                BulkBodies.Add(request.Content!.ReadAsStringAsync(cancellationToken).GetAwaiter().GetResult());
+                string body = request.Content!.ReadAsStringAsync(cancellationToken).GetAwaiter().GetResult();
+                BulkBodies.Add(body);
                 if (TimeoutResponsesRemaining > 0) {
                     TimeoutResponsesRemaining--;
                     throw new TaskCanceledException(
                         "Elasticsearch request timed out",
                         new TimeoutException());
                 }
-            }
 
-            string responseBody = isBulk
-                    ? "{\"errors\":false}"
-                    : "{}";
+                responseBody = ApplyBulk(body);
+            }
 
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) {
                 Content = new StringContent(responseBody)
             });
         }
+
+        private string ApplyBulk(string body) {
+            string[] lines = body.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+            List<string> items = [];
+            bool errors = false;
+            for (int i = 0; i < lines.Length; i++) {
+                using JsonDocument action = JsonDocument.Parse(lines[i]);
+                JsonProperty operation = action.RootElement.EnumerateObject().First();
+                long id = operation.Value.GetProperty("_id").GetInt64();
+                if (operation.Name == "delete") {
+                    bool existed = Documents.Remove(id);
+                    items.Add(Item("delete", id, existed ? 200 : 404, existed ? "deleted" : "not_found"));
+                    continue;
+                }
+
+                string source = lines[++i];
+                if (ItemErrors.TryGetValue(id, out string? error)) {
+                    errors = true;
+                    items.Add($"{{\"{operation.Name}\":{{\"_id\":\"{id}\",\"status\":400,\"error\":{{\"type\":\"{error}\",\"reason\":\"rejected\"}}}}}}");
+                    continue;
+                }
+
+                if (operation.Name == "update") {
+                    using JsonDocument update = JsonDocument.Parse(source);
+                    source = update.RootElement.GetProperty("doc").GetRawText();
+                }
+
+                bool exists = Documents.TryGetValue(id, out string? current);
+                bool unchanged = operation.Name == "update" && exists && current == source;
+                Documents[id] = source;
+                items.Add(Item(operation.Name, id, exists ? 200 : 201, unchanged ? "noop" : exists ? "updated" : "created"));
+            }
+
+            return $"{{\"errors\":{(errors ? "true" : "false")},\"items\":[{string.Join(',', items)}]}}";
+        }
+
+        private static string Item(string operation, long id, int status, string result) =>
+            $"{{\"{operation}\":{{\"_id\":\"{id}\",\"status\":{status},\"result\":\"{result}\"}}}}";
     }
 
     private sealed class WatermarkHandler(DateTime previous, int failedReads, Exception? failure) : HttpMessageHandler {

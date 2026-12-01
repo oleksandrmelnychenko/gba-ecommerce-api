@@ -471,7 +471,11 @@ public class Startup {
 
         // Price caching for logged-in users
         services.AddSingleton<IPriceCacheService, PriceCacheService>();
-        services.AddSingleton<GBA.Common.Search.ISearchCacheInvalidator, GBA.Ecommerce.Background.OutputCacheSearchInvalidator>();
+        services.AddSingleton<GBA.Ecommerce.Background.OutputCacheSearchInvalidator>();
+        services.AddSingleton<GBA.Common.Search.ISearchCacheInvalidator>(provider =>
+            provider.GetRequiredService<GBA.Ecommerce.Background.OutputCacheSearchInvalidator>());
+        services.AddSingleton<GBA.Search.Sync.ISearchPriceCacheInvalidator>(provider =>
+            provider.GetRequiredService<GBA.Ecommerce.Background.OutputCacheSearchInvalidator>());
         services.AddHostedService<GBA.Ecommerce.Background.RetailPricingContextMonitor>();
 
         services.AddScoped<ISqlContextFactory, SqlContextFactory>();
