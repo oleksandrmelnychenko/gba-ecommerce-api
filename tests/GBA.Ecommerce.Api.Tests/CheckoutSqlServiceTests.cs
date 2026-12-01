@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Data;
 using System.Globalization;
 using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Transactions;
@@ -10,12 +11,15 @@ using Dapper;
 using GBA.Common.ResourceNames;
 using GBA.Common.Search;
 using GBA.Domain.Entities;
+using GBA.Domain.Entities.Agreements;
 using GBA.Domain.Entities.Clients;
 using GBA.Domain.Entities.Delivery;
 using GBA.Domain.Entities.Products;
 using GBA.Domain.Entities.Sales;
+using GBA.Domain.Entities.Transporters;
 using GBA.Domain.Repositories.Agreements;
 using GBA.Domain.Repositories.Clients;
+using GBA.Domain.Repositories.Clients.Contracts;
 using GBA.Domain.Repositories.Clients.RetailClients;
 using GBA.Domain.Repositories.Currencies;
 using GBA.Domain.Repositories.Delivery;
@@ -25,6 +29,7 @@ using GBA.Domain.Repositories.Products;
 using GBA.Domain.Repositories.Sales;
 using GBA.Domain.Repositories.Sales.Contracts;
 using GBA.Domain.Repositories.Storages;
+using GBA.Domain.Repositories.Transporters;
 using GBA.Domain.Repositories.Users;
 using GBA.Domain.Repositories.Users.Contracts;
 using GBA.Services.Infrastructure.Checkout;
@@ -418,6 +423,125 @@ public sealed class CheckoutSqlServiceTests(CheckoutSqlFixture fixture) {
         Assert.False(retried.IsReplay);
         Assert.Equal(1, RetailSales(retailClientNetUid));
         Assert.Equal(stockBefore - 2, RetailStock(retail));
+    }
+
+    [Fact]
+    public async Task A_quick_order_line_that_is_out_of_stock_cannot_name_another_order_or_cart() {
+        if (!Ready(out CheckoutScenario scenario)) return;
+
+        RetailScenario retail = Retail();
+        Guid retailClientNetUid = CreateRetailClient();
+        OrderItem victimCartItem = await AddFreshCartItem(scenario, 0);
+        long victimCartId = ReadItem(victimCartItem.NetUid).ClientShoppingCartId!.Value;
+        long victimOrderId = LatestOrderId();
+        long lineWatermark = LatestOrderItemId();
+        double stockBefore = RetailStock(retail);
+
+        SetRetailStock(retail, 0);
+        try {
+            Sale sale = QuickSale(retail);
+            OrderItem posted = sale.Order.OrderItems.Single();
+            posted.OrderId = victimOrderId;
+            posted.ClientShoppingCartId = victimCartId;
+            posted.UserId = AnyUserId();
+            posted.Comment = "posted by the caller";
+
+            await NewOrderService().GenerateNewRetailSale(sale, retailClientNetUid, false, NewAttempt());
+
+            StoredLine line = Assert.Single(LinesCreatedSince(lineWatermark, retail.ProductId));
+            Assert.Null(line.OrderId);
+            Assert.Null(line.ClientShoppingCartId);
+            Assert.Null(line.UserId);
+            Assert.Null(line.Comment);
+            Assert.NotNull(line.MisplacedSaleId);
+        } finally {
+            SetRetailStock(retail, stockBefore);
+            DetachLinesCreatedSince(lineWatermark, retail.ProductId);
+        }
+    }
+
+    [Fact]
+    public async Task A_quick_order_line_in_stock_stores_only_the_product_and_quantity_the_caller_chose() {
+        if (!Ready(out _)) return;
+
+        RetailScenario retail = Retail();
+        Guid retailClientNetUid = CreateRetailClient();
+        long lineWatermark = LatestOrderItemId();
+        Sale sale = QuickSale(retail);
+        OrderItem posted = sale.Order.OrderItems.Single();
+        posted.OrderId = LatestOrderId();
+        posted.UserId = AnyUserId();
+        posted.Comment = "posted by the caller";
+        posted.IsFromShiftedItem = true;
+
+        await NewOrderService().GenerateNewRetailSale(sale, retailClientNetUid, false, NewAttempt());
+
+        StoredLine line = Assert.Single(LinesCreatedSince(lineWatermark, retail.ProductId));
+        Assert.Equal(SaleOrderId(RetailSaleId(retailClientNetUid)), line.OrderId);
+        Assert.Null(line.ClientShoppingCartId);
+        Assert.Null(line.UserId);
+        Assert.Null(line.Comment);
+        Assert.False(line.IsFromShiftedItem);
+        Assert.Null(line.MisplacedSaleId);
+        Assert.Equal(2d, line.Qty);
+    }
+
+    [Fact]
+    public async Task An_invoice_checkout_line_stays_the_cart_row_whatever_the_caller_posts_on_it() {
+        if (!Ready(out CheckoutScenario scenario)) return;
+
+        OrderItem item = await AddFreshCartItem(scenario, 0);
+        StoredLine before = ReadLine(item.NetUid);
+        Sale invoice = InvoiceFor(item);
+        OrderItem posted = invoice.Order.OrderItems.Single();
+        posted.Id = before.Id;
+        posted.OrderId = LatestOrderId();
+        posted.UserId = AnyUserId();
+        posted.Comment = "posted by the caller";
+        posted.PricePerItem = 0.01m;
+        posted.IsFromShiftedItem = true;
+        posted.Qty = 50;
+
+        CheckoutResult result = await NewOrderService().GenerateNewSaleWithInvoice(
+            invoice, scenario.ClientNetUid, false, scenario.WithVat, NewAttempt());
+
+        StoredLine after = ReadLine(item.NetUid);
+        Assert.Equal(SaleOrderId(result.Sale.Id), after.OrderId);
+        Assert.Null(after.ClientShoppingCartId);
+        Assert.Null(after.UserId);
+        Assert.Null(after.Comment);
+        Assert.False(after.IsFromShiftedItem);
+        Assert.Equal(before.PricePerItem, after.PricePerItem);
+        Assert.Equal(before.Qty, after.Qty);
+    }
+
+    [Fact]
+    public async Task An_offer_order_line_is_copied_from_the_offer_whatever_the_caller_posts_on_it() {
+        if (!Ready(out CheckoutScenario scenario)) return;
+
+        long productId = OfferScopeProduct(scenario, 0);
+        (Guid offerNetUid, Guid offerItemNetUid) = CreateOffer(scenario, productId, 2);
+        long lineWatermark = LatestOrderItemId();
+        ClientShoppingCart selection = OfferSelection(offerNetUid, offerItemNetUid, 2);
+        OrderItem posted = selection.OrderItems.Single();
+        posted.OrderId = LatestOrderId();
+        posted.ProductId = OfferScopeProduct(scenario, 1);
+        posted.Comment = "posted by the caller";
+        posted.PricePerItem = 0.01m;
+        posted.IsFromShiftedItem = true;
+
+        CheckoutResult result = await NewOfferService().GenerateNewOrderAndSaleFromOffer(
+            selection, scenario.ClientNetUid, false, NewAttempt());
+
+        StoredLine line = Assert.Single(LinesCreatedSince(lineWatermark, productId));
+        long orderId = SaleOrderId(result.Sale.Id);
+        Assert.Equal(orderId, line.OrderId);
+        Assert.Null(line.ClientShoppingCartId);
+        Assert.Equal(OrderUserId(orderId), line.UserId);
+        Assert.Null(line.Comment);
+        Assert.False(line.IsFromShiftedItem);
+        Assert.Equal(1.25m, line.PricePerItem);
+        Assert.Empty(LinesCreatedSince(lineWatermark, OfferScopeProduct(scenario, 1)));
     }
 
     private static async Task<T[]> SettleSameKeyRace<T>(IEnumerable<Task<T>> submissions) {
@@ -1015,6 +1139,228 @@ public sealed class CheckoutSqlServiceTests(CheckoutSqlFixture fixture) {
             new { operationNetUid }) == 1;
     }
 
+    private string OwnTtnNumber(long ownTtnId) {
+        using SqlConnection connection = fixture.Open();
+        return connection.ExecuteScalar<string>("SELECT Number FROM dbo.CustomersOwnTtn WHERE ID = @ownTtnId;", new { ownTtnId })!;
+    }
+
+    private long LatestOrderId() {
+        using SqlConnection connection = fixture.Open();
+        return connection.ExecuteScalar<long>("SELECT MAX(ID) FROM dbo.[Order];");
+    }
+
+    private long LatestOrderItemId() {
+        using SqlConnection connection = fixture.Open();
+        return connection.ExecuteScalar<long>("SELECT MAX(ID) FROM dbo.OrderItem;");
+    }
+
+    private long AnyUserId() {
+        using SqlConnection connection = fixture.Open();
+        return connection.ExecuteScalar<long>("SELECT TOP (1) ID FROM dbo.[User] WHERE Deleted = 0 ORDER BY ID;");
+    }
+
+    private long? OrderUserId(long orderId) {
+        using SqlConnection connection = fixture.Open();
+        return connection.ExecuteScalar<long?>("SELECT UserID FROM dbo.[Order] WHERE ID = @orderId;", new { orderId });
+    }
+
+    private void SetRetailStock(RetailScenario retail, double amount) {
+        using SqlConnection connection = fixture.Open();
+        connection.Execute("""
+            UPDATE dbo.ProductAvailability SET Amount = @amount
+            WHERE ID = (
+                SELECT TOP (1) ID FROM dbo.ProductAvailability
+                WHERE ProductID = @ProductId AND StorageID = @StorageId AND Deleted = 0
+                ORDER BY ID);
+            """, new { retail.ProductId, retail.StorageId, amount });
+    }
+
+    private long RetailSaleId(Guid retailClientNetUid) {
+        using SqlConnection connection = fixture.Open();
+        return connection.QuerySingle<long>(
+            "SELECT s.ID FROM dbo.Sale s JOIN dbo.RetailClient r ON r.ID = s.RetailClientId WHERE r.NetUID = @retailClientNetUid;",
+            new { retailClientNetUid });
+    }
+
+    private const string StoredLineSql = """
+        SELECT
+            i.ID AS Id,
+            i.OrderID AS OrderId,
+            i.ClientShoppingCartID AS ClientShoppingCartId,
+            i.UserId AS UserId,
+            i.Comment,
+            i.IsFromShiftedItem,
+            i.MisplacedSaleID AS MisplacedSaleId,
+            i.PricePerItem,
+            CAST(i.Qty AS float) AS Qty
+        FROM dbo.OrderItem i
+        """;
+
+    private List<StoredLine> LinesCreatedSince(long lineWatermark, long productId) {
+        using SqlConnection connection = fixture.Open();
+        return connection.Query<StoredLine>(
+            StoredLineSql + " WHERE i.ID > @lineWatermark AND i.ProductID = @productId ORDER BY i.ID;",
+            new { lineWatermark, productId }).ToList();
+    }
+
+    private StoredLine ReadLine(Guid netUid) {
+        using SqlConnection connection = fixture.Open();
+        return connection.QuerySingle<StoredLine>(StoredLineSql + " WHERE i.NetUID = @netUid;", new { netUid });
+    }
+
+    private void DetachLinesCreatedSince(long lineWatermark, long productId) {
+        using SqlConnection connection = fixture.Open();
+        connection.Execute(
+            "UPDATE dbo.OrderItem SET OrderID = NULL, ClientShoppingCartID = NULL WHERE ID > @lineWatermark AND ProductID = @productId AND MisplacedSaleID IS NOT NULL;",
+            new { lineWatermark, productId });
+    }
+
+    private StoredSale ReadSale(long saleId) {
+        using SqlConnection connection = fixture.Open();
+        return connection.QuerySingle<StoredSale>("""
+            SELECT
+                s.UserID AS UserId,
+                s.IsAcceptedToPacking,
+                s.IsMerged,
+                s.ParentNetId,
+                s.IsCashOnDelivery,
+                s.CashOnDeliveryAmount,
+                s.ShippingAmount,
+                s.HasDocuments,
+                s.IsPrintedPaymentInvoice,
+                s.IsFullPayment,
+                s.RetailClientId,
+                s.MisplacedSaleId,
+                s.SaleInvoiceDocumentID AS SaleInvoiceDocumentId,
+                s.CustomersOwnTtnID AS CustomersOwnTtnId,
+                s.WorkplaceID AS WorkplaceId,
+                s.TransporterID AS TransporterId,
+                s.DeliveryRecipientID AS DeliveryRecipientId,
+                s.DeliveryRecipientAddressID AS DeliveryRecipientAddressId,
+                s.Comment
+            FROM dbo.Sale s
+            WHERE s.ID = @saleId;
+            """, new { saleId });
+    }
+
+    private (long RecipientId, long AddressId) DeliveryIds(Guid recipientNetUid, Guid addressNetUid) {
+        using SqlConnection connection = fixture.Open();
+        return connection.QuerySingle<(long, long)>(
+            "SELECT (SELECT ID FROM dbo.DeliveryRecipient WHERE NetUID = @recipientNetUid), (SELECT ID FROM dbo.DeliveryRecipientAddress WHERE NetUID = @addressNetUid);",
+            new { recipientNetUid, addressNetUid });
+    }
+
+    private ForeignLinks CreateForeignLinks(CheckoutScenario scenario) {
+        using SqlConnection connection = fixture.Open();
+        SaleRepositoriesFactory sales = new();
+        long retailClientId = new RetailClientRepository(connection).Add(new RetailClient {
+            Name = "Checkout Foreign Retail",
+            PhoneNumber = "+380000000002",
+            ShoppingCartJson = "[]"
+        });
+
+        return new ForeignLinks(
+            retailClientId,
+            CreateWorkplace(scenario, null).Id,
+            sales.NewSaleRepository(connection).AddCustomersOwnTtn(new CustomersOwnTtn { Number = "FOREIGN-TTN" }),
+            sales.NewMisplacedSaleRepository(connection).Add(new MisplacedSale { RetailClientId = retailClientId }),
+            sales.NewSaleInvoiceDocumentRepository(connection).Add(new SaleInvoiceDocument { City = "Kyiv" }));
+    }
+
+    private (long Id, Guid NetUid) CreateWorkplace(CheckoutScenario scenario, long? selectedClientAgreementId) {
+        using SqlConnection connection = fixture.Open();
+        IWorkplaceRepository workplaces = new ClientRepositoriesFactory().NewWorkplaceRepository(connection);
+        long workplaceId = workplaces.AddWorkplace(new Workplace {
+            FirstName = "Checkout",
+            MiddleName = "Test",
+            LastName = "Workplace",
+            Email = $"{Guid.NewGuid():N}@checkout.test",
+            PhoneNumber = "+380000000003",
+            MainClientId = scenario.ClientId,
+            Abbreviation = "CW",
+            Region = "uk"
+        });
+        if (selectedClientAgreementId.HasValue)
+            workplaces.AddWorkplaceClientAgreement(new WorkplaceClientAgreement {
+                WorkplaceId = workplaceId,
+                ClientAgreementId = selectedClientAgreementId.Value,
+                IsSelected = true
+            });
+
+        return (workplaceId, connection.ExecuteScalar<Guid>("SELECT NetUID FROM dbo.Workplace WHERE ID = @workplaceId;", new { workplaceId }));
+    }
+
+    private (long Id, Guid NetUid, string Name) SelectableTransporter() {
+        using SqlConnection connection = fixture.Open();
+        return connection.QueryFirst<(long, Guid, string)>("""
+            SELECT TOP (1) t.ID, t.NetUID, t.Name
+            FROM dbo.Transporter t
+            JOIN dbo.TransporterType tt ON tt.ID = t.TransporterTypeID AND tt.Deleted = 0
+            WHERE t.Deleted = 0
+            ORDER BY t.ID;
+            """);
+    }
+
+    private long DeletedTransporterId() {
+        using SqlConnection connection = fixture.Open();
+        long typeId = connection.ExecuteScalar<long>("SELECT TOP (1) ID FROM dbo.TransporterType WHERE Deleted = 0 ORDER BY ID;");
+        long transporterId = new TransporterRepository(connection).Add(new Transporter {
+            Name = "Checkout removed transporter",
+            TransporterTypeId = typeId,
+            CssClass = string.Empty
+        });
+        connection.Execute("UPDATE dbo.Transporter SET Deleted = 1 WHERE ID = @transporterId;", new { transporterId });
+        return transporterId;
+    }
+
+    private long ManagerId(CheckoutScenario scenario) {
+        using SqlConnection connection = fixture.Open();
+        return new UserRepositoriesFactory().NewUserRepository(connection).GetManagerOrGBAIdByClientNetId(scenario.ClientNetUid);
+    }
+
+    private long ScenarioProductId(CheckoutScenario scenario, int index) {
+        using SqlConnection connection = fixture.Open();
+        return connection.ExecuteScalar<long>(
+            "SELECT ID FROM dbo.Product WHERE NetUID = @netUid;",
+            new { netUid = scenario.ProductNetUids[index] });
+    }
+
+    private Guid AddOfferLine(Guid offerNetUid, long productId, double qty) {
+        using SqlConnection connection = fixture.Open();
+        long offerId = connection.ExecuteScalar<long>("SELECT ID FROM dbo.ClientShoppingCart WHERE NetUID = @offerNetUid;", new { offerNetUid });
+        long itemId = new OrderItemRepository(connection).Add(new OrderItem {
+            ClientShoppingCartId = offerId,
+            ProductId = productId,
+            Qty = qty,
+            OverLordQty = qty,
+            OrderedQty = qty,
+            PricePerItem = 1.25m,
+            ExchangeRateAmount = 1m,
+            IsValidForCurrentSale = true
+        });
+        return connection.ExecuteScalar<Guid>("SELECT NetUID FROM dbo.OrderItem WHERE ID = @itemId;", new { itemId });
+    }
+
+    private double PurchaseStock(long productId, CheckoutScenario scenario) {
+        using SqlConnection connection = fixture.Open();
+        return connection.ExecuteScalar<double>("""
+            SELECT CAST(pa.Amount AS float)
+            FROM dbo.ProductAvailability pa
+            JOIN dbo.Organization o ON o.StorageID = pa.StorageID
+            WHERE o.ID = @OrganizationId AND pa.ProductID = @productId AND pa.Deleted = 0;
+            """, new { productId, scenario.OrganizationId });
+    }
+
+    private void SetPurchaseStock(long productId, CheckoutScenario scenario, double amount) {
+        using SqlConnection connection = fixture.Open();
+        connection.Execute("""
+            UPDATE pa SET pa.Amount = @amount
+            FROM dbo.ProductAvailability pa
+            JOIN dbo.Organization o ON o.StorageID = pa.StorageID
+            WHERE o.ID = @OrganizationId AND pa.ProductID = @productId AND pa.Deleted = 0;
+            """, new { productId, scenario.OrganizationId, amount });
+    }
+
     private sealed record CheckoutScenario {
         public long ClientId { get; init; }
         public Guid ClientNetUid { get; init; }
@@ -1044,5 +1390,46 @@ public sealed class CheckoutSqlServiceTests(CheckoutSqlFixture fixture) {
         public long? OrderId { get; init; }
         public bool Deleted { get; init; }
         public double ReservedQty { get; init; }
+    }
+
+    private sealed record ForeignLinks(
+        long RetailClientId,
+        long WorkplaceId,
+        long OwnTtnId,
+        long MisplacedSaleId,
+        long InvoiceDocumentId);
+
+    private sealed class StoredLine {
+        public long Id { get; init; }
+        public long? OrderId { get; init; }
+        public long? ClientShoppingCartId { get; init; }
+        public long? UserId { get; init; }
+        public string? Comment { get; init; }
+        public bool IsFromShiftedItem { get; init; }
+        public long? MisplacedSaleId { get; init; }
+        public decimal PricePerItem { get; init; }
+        public double Qty { get; init; }
+    }
+
+    private sealed class StoredSale {
+        public long? UserId { get; init; }
+        public bool IsAcceptedToPacking { get; init; }
+        public bool IsMerged { get; init; }
+        public Guid? ParentNetId { get; init; }
+        public bool IsCashOnDelivery { get; init; }
+        public decimal CashOnDeliveryAmount { get; init; }
+        public decimal ShippingAmount { get; init; }
+        public bool HasDocuments { get; init; }
+        public bool IsPrintedPaymentInvoice { get; init; }
+        public bool IsFullPayment { get; init; }
+        public long? RetailClientId { get; init; }
+        public long? MisplacedSaleId { get; init; }
+        public long? SaleInvoiceDocumentId { get; init; }
+        public long? CustomersOwnTtnId { get; init; }
+        public long? WorkplaceId { get; init; }
+        public long? TransporterId { get; init; }
+        public long? DeliveryRecipientId { get; init; }
+        public long? DeliveryRecipientAddressId { get; init; }
+        public string? Comment { get; init; }
     }
 }

@@ -1047,7 +1047,10 @@ public sealed class OrderService : IOrderService {
                 ClientAgreementId = clientAgreement.Id
             };
 
-            List<OrderItem> requestedOrderItems = sale.Order.OrderItems.Where(i => i.Qty > 0).ToList();
+            List<OrderItem> requestedOrderItems = sale.Order.OrderItems
+                .Where(i => i.Qty > 0)
+                .Select(ShopOrderLines.FromRequest)
+                .ToList();
 
             foreach (OrderItem orderItem in requestedOrderItems)
                 ApplyAuthoritativeRetailProduct(connection, storage, clientAgreement, orderItem);

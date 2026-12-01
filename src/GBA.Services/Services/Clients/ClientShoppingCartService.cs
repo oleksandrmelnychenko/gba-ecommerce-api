@@ -211,27 +211,28 @@ public sealed class ClientShoppingCartService : IClientShoppingCartService {
 
         return Task.FromResult(RunKeyedCartWrite(ledgerRequest, input, (connection, effects) => {
             CartContext context = ResolveCartContext(connection, clientNetId);
+            OrderItem cartLine = ShopOrderLines.FromRequest(orderItem);
 
-            ApplyAuthoritativeProduct(connection, context.ClientAgreement, orderItem);
+            ApplyAuthoritativeProduct(connection, context.ClientAgreement, cartLine);
 
             IShoppingCartStockRepository stock = _clientRepositoriesFactory.NewShoppingCartStockRepository(connection);
             OpenCart cart = OpenCartForAdding(connection, stock, context);
 
-            stock.LockProductStock(new[] { orderItem.ProductId });
+            stock.LockProductStock(new[] { cartLine.ProductId });
 
-            List<ProductAvailability> availabilities = ReadPurchasableStock(connection, context, orderItem.ProductId);
+            List<ProductAvailability> availabilities = ReadPurchasableStock(connection, context, cartLine.ProductId);
             double sellableQuantity = SellableQuantity(availabilities);
 
-            if (sellableQuantity < orderItem.Qty)
+            if (sellableQuantity < cartLine.Qty)
                 throw new LocalizedException(
                     ClientShoppingCartResourceNames.INSUFFICIENT_QTY_OF_PRODUCTS,
                     sellableQuantity
                 );
 
-            OrderItem line = AddToCart(connection, stock, cart, orderItem, availabilities, orderItem.Qty, effects);
+            OrderItem line = AddToCart(connection, stock, cart, cartLine, availabilities, cartLine.Qty, effects);
 
             stock.ExtendCart(cart.Id, DateTime.Now.Date);
-            effects.StockChanged(line.ProductId, orderItem.Product.NetUid);
+            effects.StockChanged(line.ProductId, cartLine.Product.NetUid);
 
             return LoadCartLine(connection, line.Id, context.ClientAgreement);
         }, CartAddOperation));
@@ -262,17 +263,18 @@ public sealed class ClientShoppingCartService : IClientShoppingCartService {
 
         return Task.FromResult(RunKeyedCartWrite(ledgerRequest, input, (connection, effects) => {
             CartContext context = ResolveCartContext(connection, clientNetId);
+            List<OrderItem> cartLines = requested.Select(ShopOrderLines.FromRequest).ToList();
 
-            foreach (OrderItem orderItem in requested)
+            foreach (OrderItem orderItem in cartLines)
                 ApplyAuthoritativeProduct(connection, context.ClientAgreement, orderItem);
 
             IShoppingCartStockRepository stock = _clientRepositoriesFactory.NewShoppingCartStockRepository(connection);
             OpenCart cart = OpenCartForAdding(connection, stock, context);
 
-            stock.LockProductStock(requested.Select(item => item.ProductId));
+            stock.LockProductStock(cartLines.Select(item => item.ProductId));
 
             List<long> lineIds = new();
-            foreach (OrderItem orderItem in requested) {
+            foreach (OrderItem orderItem in cartLines) {
                 List<ProductAvailability> availabilities = ReadPurchasableStock(connection, context, orderItem.ProductId);
                 double qty = Math.Min(orderItem.Qty, SellableQuantity(availabilities));
                 if (qty <= 0d) continue;
