@@ -6,6 +6,7 @@ using GBA.Common.Search;
 using GBA.Search.Configuration;
 using GBA.Search.Elasticsearch;
 using GBA.Search.Services;
+using GBA.Search.Services.Synonyms;
 using GBA.Search.Sync;
 using GBA.Search.Text;
 using Microsoft.Extensions.Configuration;
@@ -28,6 +29,9 @@ public static class ServiceCollectionExtensions {
         services.TryAddSingleton<ISearchCacheInvalidator, NoOpSearchCacheInvalidator>();
         services.TryAddSingleton<ISearchPriceCacheInvalidator, NoOpSearchPriceCacheInvalidator>();
         services.AddSingleton<SearchTextProcessor>();
+        services.Configure<SearchSynonymsSettings>(
+            configuration.GetSection(SearchSynonymsSettings.SectionName));
+        services.TryAddSingleton<ISynonymProvider, FileSynonymProvider>();
 
         services.AddSingleton(connectionFactory);
         services.AddSingleton<ProductSyncRepository>();

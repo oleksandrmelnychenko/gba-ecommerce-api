@@ -7,6 +7,7 @@ using GBA.Common.WebApi;
 using GBA.Common.WebApi.RoutingConfiguration.Maps;
 using GBA.Search.Elasticsearch;
 using GBA.Search.Models;
+using GBA.Search.Services;
 using GBA.Search.Sync;
 using GBA.Common.IdentityConfiguration.Policies;
 using GBA.Common.Middleware;
@@ -30,6 +31,7 @@ public sealed class ElasticsearchController(
     private const int _defaultSearchLimit = 20;
     private const int _maxSearchLimit = 100;
     private const int _maxSearchOffset = 5000;
+    private const string _searchRetryAfterSeconds = "5";
 
     [HttpGet]
     [Route("health")]
@@ -104,11 +106,18 @@ public sealed class ElasticsearchController(
         [FromQuery] int offset = 0,
         CancellationToken ct = default) {
 
+        if (offset > _maxSearchOffset) {
+            return Ok(SuccessResponseBody(ProductSearchResult.Empty));
+        }
+
         string locale = RouteData.Values["culture"]?.ToString() ?? "uk";
         int esLimit = limit <= 0 ? _defaultSearchLimit : Math.Min(limit, _maxSearchLimit);
-        int esOffset = offset < 0 ? 0 : Math.Min(offset, _maxSearchOffset);
-        ProductSearchResult result = await searchService.SearchAsync(query, locale, esLimit, esOffset, ct);
-        return Ok(SuccessResponseBody(result));
+        try {
+            ProductSearchResult result = await searchService.SearchAsync(query, locale, esLimit, Math.Max(offset, 0), ct);
+            return Ok(SuccessResponseBody(result));
+        } catch (SearchBackendUnavailableException) {
+            return SearchUnavailableResponse();
+        }
     }
 
     [HttpGet]
@@ -120,8 +129,21 @@ public sealed class ElasticsearchController(
         CancellationToken ct = default) {
 
         string locale = RouteData.Values["culture"]?.ToString() ?? "uk";
-        ElasticsearchDebugResult result = await searchService.SearchDebugAsync(query, locale, limit, offset, ct);
-        return Ok(SuccessResponseBody(result));
+        int esLimit = limit <= 0 ? _defaultSearchLimit : Math.Min(limit, _maxSearchLimit);
+        int esOffset = Math.Clamp(offset, 0, _maxSearchOffset);
+        try {
+            ElasticsearchDebugResult result = await searchService.SearchDebugAsync(query, locale, esLimit, esOffset, ct);
+            return Ok(SuccessResponseBody(result));
+        } catch (SearchBackendUnavailableException) {
+            return SearchUnavailableResponse();
+        }
+    }
+
+    private IActionResult SearchUnavailableResponse() {
+        Response.Headers.RetryAfter = _searchRetryAfterSeconds;
+        return StatusCode(
+            StatusCodes.Status503ServiceUnavailable,
+            ErrorResponseBody("Search is temporarily unavailable.", HttpStatusCode.ServiceUnavailable));
     }
 
     private IActionResult ServiceUnavailableResponse(

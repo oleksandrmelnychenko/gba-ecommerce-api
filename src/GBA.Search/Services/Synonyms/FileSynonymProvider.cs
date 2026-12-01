@@ -49,7 +49,7 @@ public sealed class FileSynonymProvider(
                 int maxLen = Math.Min(_maxPhraseLen, tokens.Count - i);
 
                 for (int len = maxLen; len >= 1; len--) {
-                    string key = string.Join(' ', tokens.Skip(i).Take(len));
+                    string key = PhraseKey(tokens.Skip(i).Take(len));
                     if (_map.TryGetValue(key, out string? canonical)) {
                         output.AddRange(canonical.Split(' ', StringSplitOptions.RemoveEmptyEntries));
                         i += len;
@@ -179,14 +179,14 @@ public sealed class FileSynonymProvider(
                 continue;
             }
 
-            map[canonicalNormalized] = canonicalNormalized;
+            map[PhraseKey(textProcessor.Tokenize(canonicalNormalized))] = canonicalNormalized;
 
             foreach (string variant in variants) {
                 string variantNormalized = NormalizePhrase(variant);
                 if (string.IsNullOrWhiteSpace(variantNormalized)) {
                     continue;
                 }
-                map[variantNormalized] = canonicalNormalized;
+                map[PhraseKey(textProcessor.Tokenize(variantNormalized))] = canonicalNormalized;
             }
         }
 
@@ -201,6 +201,14 @@ public sealed class FileSynonymProvider(
 
     private string NormalizePhrase(string phrase) {
         return textProcessor.NormalizeText(phrase);
+    }
+
+    internal static string PhraseKey(IEnumerable<string> tokens) {
+        return string.Join(
+            ' ',
+            tokens
+                .Select(token => CyrillicLightStemmer.TryStem(token, out string stem) ? stem : token)
+                .Order(StringComparer.Ordinal));
     }
 
     private static int GetMaxPhraseLen(IEnumerable<string> keys) {

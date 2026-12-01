@@ -4,13 +4,13 @@ using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Net.Http.Headers;
-using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using GBA.Search.Models;
 using GBA.Search.Services;
+using GBA.Search.Services.Synonyms;
 using GBA.Search.Sync;
 using GBA.Search.Text;
 using Microsoft.Extensions.Logging;
@@ -26,19 +26,21 @@ public sealed class ElasticsearchProductSearchService : IElasticsearchProductSea
     private const int MaxSearchTerms = 16;
     private const int MaxNgramSearchTermLength = 15;
     private const int MinNgramSearchTermLength = 3;
+    private const int RequiredShortTermLength = 2;
     private const int MaxCompactCodeTerms = 6;
     private const int MinFuzzyLetters = 4;
+    private const string SearchTimeout = "5s";
 
     private readonly HttpClient _http;
     private readonly ElasticsearchSettings _settings;
     private readonly SearchTextProcessor _textProcessor;
+    private readonly ISynonymProvider? _synonyms;
     private readonly ILogger<ElasticsearchProductSearchService> _log;
 
     private static readonly JsonSerializerOptions JsonOptions = new() {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase
     };
 
-    private static readonly Regex SpecialCharsRegex = new(@"[+\-=&|><!(){}\[\]^""~*?:\\/]", RegexOptions.Compiled);
     private static readonly Regex FuzzyWordRegex = new(@"[\p{L}\p{Nd}]+", RegexOptions.Compiled);
     private static readonly Regex DimensionSeparatorRegex = new(
         @"\d\s*[xх×]\s*\d",
@@ -62,49 +64,44 @@ public sealed class ElasticsearchProductSearchService : IElasticsearchProductSea
         HttpClient httpClient,
         IOptions<ElasticsearchSettings> settings,
         SearchTextProcessor textProcessor,
-        ILogger<ElasticsearchProductSearchService> logger) {
+        ILogger<ElasticsearchProductSearchService> logger,
+        ISynonymProvider? synonymProvider = null) {
         _http = httpClient;
         _settings = settings.Value;
         _textProcessor = textProcessor;
+        _synonyms = synonymProvider;
         _log = logger;
     }
 
     public async Task<ProductSearchResult> SearchAsync(
         string query, string locale = "uk", int limit = 20, int offset = 0, CancellationToken ct = default) {
-
-        if (string.IsNullOrWhiteSpace(query))
-            return ProductSearchResult.Empty;
-
-        object esQuery = BuildSearchQuery(query, locale, limit, offset);
-        SearchResult result = await ExecuteSearchAsync(esQuery, ct);
-        bool isFallback = false;
-        if (result.Total == 0 && BuildFuzzyFallbackQuery(query, limit, offset) is { } fuzzyQuery) {
-            SearchResult fuzzy = await ExecuteSearchAsync(fuzzyQuery, ct);
-            if (fuzzy.Total > 0) {
-                result = fuzzy with { TookMs = result.TookMs + fuzzy.TookMs };
-                isFallback = true;
-            }
-        }
+        ProductSearchResultWithDocs result = await SearchWithDocsAsync(query, locale, limit, offset, ct);
 
         return new ProductSearchResult {
-            ProductIds = result.Ids,
-            TotalCount = result.Total,
-            SearchTimeMs = result.TookMs,
-            IsFallback = isFallback
+            ProductIds = result.Documents.Select(document => document.Id).ToList(),
+            TotalCount = result.TotalCount,
+            SearchTimeMs = result.SearchTimeMs,
+            IsFallback = result.IsFallback
         };
     }
 
     public async Task<ProductSearchResultWithDocs> SearchWithDocsAsync(
         string query, string locale = "uk", int limit = 20, int offset = 0, CancellationToken ct = default) {
-
-        if (string.IsNullOrWhiteSpace(query))
+        SearchPlan? strict = CreatePlan(query, relaxed: false);
+        if (strict is null)
             return ProductSearchResultWithDocs.Empty;
 
-        object esQuery = BuildSearchQuery(query, locale, limit, offset);
-        SearchResultWithDocs result = await ExecuteSearchWithDocsAsync(esQuery, ct);
+        SearchResult result = await ExecuteSearchAsync(BuildSearchQuery(strict, locale, limit, offset), ct);
+        if (result.Total == 0
+            && CreatePlan(query, relaxed: true) is { } relaxed
+            && !string.Equals(relaxed.Signature, strict.Signature, StringComparison.Ordinal)) {
+            SearchResult second = await ExecuteSearchAsync(BuildSearchQuery(relaxed, locale, limit, offset), ct);
+            result = second with { TookMs = result.TookMs + second.TookMs };
+        }
+
         bool isFallback = false;
         if (result.Total == 0 && BuildFuzzyFallbackQuery(query, limit, offset) is { } fuzzyQuery) {
-            SearchResultWithDocs fuzzy = await ExecuteSearchWithDocsAsync(fuzzyQuery, ct);
+            SearchResult fuzzy = await ExecuteSearchAsync(fuzzyQuery, ct);
             if (fuzzy.Total > 0) {
                 result = fuzzy with { TookMs = result.TookMs + fuzzy.TookMs };
                 isFallback = true;
@@ -136,52 +133,110 @@ public sealed class ElasticsearchProductSearchService : IElasticsearchProductSea
             Locale = locale
         };
 
-        if (string.IsNullOrWhiteSpace(query)) {
+        SearchPlan? plan = CreatePlan(query, relaxed: false);
+        if (plan is null) {
             return debug;
         }
 
-        string normalized = NumberNormalizer.NormalizeQuery(query);
-        string[] terms = normalized.Split(' ', StringSplitOptions.RemoveEmptyEntries)
-            .Take(MaxSearchTerms)
-            .ToArray();
+        debug.NormalizedQuery = NumberNormalizer.NormalizeQuery(query);
+        debug.Terms = plan.Groups.SelectMany(group => group.Terms).Select(term => term.Text).ToList();
 
-        debug.NormalizedQuery = normalized;
-        debug.Terms = terms.ToList();
-
-        object esQuery = BuildSearchQuery(query, locale, limit, offset);
+        object esQuery = BuildSearchQuery(plan, locale, limit, offset);
         debug.ElasticsearchQuery = JsonSerializer.Serialize(esQuery, new JsonSerializerOptions { WriteIndented = true });
 
         SearchResult result = await ExecuteSearchAsync(esQuery, ct);
 
         debug.TotalFound = result.Total;
         debug.SearchTimeMs = result.TookMs;
-        debug.ProductIds = result.Ids;
+        debug.ProductIds = result.Documents.Select(document => document.Id).ToList();
 
         return debug;
     }
 
-    private object BuildSearchQuery(string query, string locale, int limit, int offset) {
-        string normalized = NumberNormalizer.NormalizeQuery(query);
-        string normalizedLower = normalized.ToLowerInvariant();
-        // Every term is repeated across the searchable fields and ranking filters.
-        // Keep the generated bool query comfortably below Elasticsearch's clause limit.
-        string[] terms = normalized.Split(' ', StringSplitOptions.RemoveEmptyEntries)
-            .Select(t => EscapeElasticsearchQuery(t.ToLowerInvariant()))
-            .Take(MaxSearchTerms)
-            .ToArray();
-        // Keep original terms for size field (preserves "=" and other special chars)
-        string[] originalTerms = query.Split(' ', StringSplitOptions.RemoveEmptyEntries)
-            .Select(t => t.ToLowerInvariant())
-            .Take(MaxSearchTerms)
-            .ToArray();
+    private SearchPlan? CreatePlan(string? query, bool relaxed) {
+        if (string.IsNullOrWhiteSpace(query)) return null;
 
-        if (terms.Length == 0)
-            return BuildMatchAllQuery(limit, offset);
+        List<SearchTermGroup> groups = ParseAlternatives(query, relaxed).ToList();
+        if (groups.Count == 0) return null;
 
-        string compactCode = NumberNormalizer.FoldLookalikes(string.Concat(terms));
+        string normalized = _textProcessor.NormalizeText(query);
+        string? rewritten = _synonyms?.Apply(normalized);
+        if (!string.IsNullOrWhiteSpace(rewritten)
+            && !string.Equals(rewritten, normalized, StringComparison.Ordinal)) {
+            HashSet<string> known = groups.Select(GroupKey).ToHashSet(StringComparer.Ordinal);
+            groups.AddRange(ParseAlternatives(rewritten, relaxed).Where(group => known.Add(GroupKey(group))));
+        }
+
+        return new SearchPlan(groups, !relaxed);
+    }
+
+    private static IReadOnlyList<SearchTermGroup> ParseAlternatives(string query, bool relaxed) {
+        IReadOnlyList<SearchTermGroup> groups = SearchQueryParser.ParseGroups(query, MaxSearchTerms, relaxed);
+        return relaxed || groups.All(group => group.IsCodeLike)
+            ? groups
+            : SearchQueryParser.Merge(groups);
+    }
+
+    private static string GroupKey(SearchTermGroup group) =>
+        FileSynonymProvider.PhraseKey(group.Terms.Select(term => term.Text));
+
+    private static object BuildSearchQuery(SearchPlan plan, string locale, int limit, int offset) {
+        List<object> functions = new List<object>();
+        List<List<object>> alternatives = new List<List<object>>();
+        foreach (SearchTermGroup group in plan.Groups) {
+            alternatives.Add(BuildGroupQuery(group, locale, plan.RequireShortTerms, functions, alternatives.Count == 0));
+        }
+
+        List<object> mustClauses = alternatives.Count == 1
+            ? alternatives[0]
+            : [
+                new {
+                    @bool = new {
+                        should = alternatives.Select(clauses => (object)new { @bool = new { must = clauses } }).ToArray(),
+                        minimum_should_match = 1
+                    }
+                }
+            ];
+
+        return new {
+            from = offset,
+            size = limit,
+            timeout = SearchTimeout,
+            _source = SourceFields,
+            query = new {
+                function_score = new {
+                    query = new {
+                        @bool = new {
+                            must = mustClauses,
+                            filter = new[] {
+                                new { term = new { isForWeb = true } }
+                            }
+                        }
+                    },
+                    functions = functions,
+                    score_mode = "sum",
+                    boost_mode = "replace"
+                }
+            },
+            sort = new object[] {
+                "_score",
+                new Dictionary<string, object> { ["nameUA.keyword"] = new { order = "asc" } },
+                new { id = new { order = "asc" } }
+            }
+        };
+    }
+
+    private static List<object> BuildGroupQuery(
+        SearchTermGroup group,
+        string locale,
+        bool requireShortTerms,
+        List<object> functions,
+        bool scoreAvailability) {
+        string[] terms = group.Terms.Select(term => term.Text).ToArray();
+        string[] originalTerms = group.Terms.Select(term => term.Original).ToArray();
+        string compactCode = group.CompactCode;
         bool[] requiredTerms = terms
-            .Select((term, i) => IsNgramSearchable(term)
-                                 || IsDimensionSearchTerm(i < originalTerms.Length ? originalTerms[i] : term))
+            .Select((term, i) => IsNgramSearchable(term) || IsDimensionSearchTerm(originalTerms[i]))
             .ToArray();
         bool hasRequiredTerm = requiredTerms.Any(required => required);
         bool useCompactCode = terms.Length is > 1 and <= MaxCompactCodeTerms
@@ -190,11 +245,10 @@ public sealed class ElasticsearchProductSearchService : IElasticsearchProductSea
         // Build must clauses - each term must match somewhere (AND logic between terms)
         List<object> mustClauses = new List<object>();
         for (int i = 0; i < terms.Length; i++) {
-            string originalTerm = i < originalTerms.Length ? originalTerms[i] : terms[i];
             if (requiredTerms[i]) {
-                mustClauses.Add(BuildTermMatchQuery(terms[i], locale, originalTerm));
-            } else if (!hasRequiredTerm) {
-                mustClauses.Add(BuildShortTermMatchQuery(terms[i], originalTerm));
+                mustClauses.Add(BuildTermMatchQuery(terms[i], locale, originalTerms[i]));
+            } else if (!hasRequiredTerm || requireShortTerms && terms[i].Length == RequiredShortTermLength) {
+                mustClauses.Add(BuildShortTermMatchQuery(terms[i], originalTerms[i]));
             }
         }
 
@@ -222,12 +276,9 @@ public sealed class ElasticsearchProductSearchService : IElasticsearchProductSea
         // 6. (OriginalNumber OR SearchName OR SearchNameUA) DESC
         // 7. (SearchDescription OR SearchDescriptionUA) DESC
         // 8. SearchSize_Match DESC
-        List<object> functions = new List<object>();
 
         // Analyze terms to determine scoring strategy
-        bool hasCyrillicTerms = terms.Any(t => t.Any(c =>
-            (c >= 'а' && c <= 'я') || (c >= 'А' && c <= 'Я') ||
-            c == 'і' || c == 'ї' || c == 'є' || c == 'ґ'));
+        bool hasCyrillicTerms = terms.Any(ContainsCyrillic);
 
         // Detect dimension-like queries (d=45, 15x5, M14x1.5)
         bool isDimensionQuery = originalTerms.Any(IsDimensionSearchTerm);
@@ -241,15 +292,17 @@ public sealed class ElasticsearchProductSearchService : IElasticsearchProductSea
         });
 
         // 2. Available (products in stock)
-        functions.Add(new {
-            filter = new { term = new { available = true } },
-            weight = 50000
-        });
+        if (scoreAvailability) {
+            functions.Add(new {
+                filter = new { term = new { available = true } },
+                weight = 50000
+            });
+        }
 
         // 3. Exact match on SearchNameUA (for Cyrillic queries)
         if (hasCyrillicTerms) {
             functions.Add(new {
-                filter = BuildExactMatchQuery("searchNameUA", normalizedLower.Replace(" ", "")),
+                filter = BuildExactMatchQuery("searchNameUA", string.Concat(terms)),
                 weight = 40000
             });
         }
@@ -287,15 +340,10 @@ public sealed class ElasticsearchProductSearchService : IElasticsearchProductSea
 
         // Per-term scoring with different weights based on term type
         for (int i = 0; i < terms.Length; i++) {
-            string term = terms[i];
-            string originalTerm = i < originalTerms.Length ? originalTerms[i] : term;
-            string termLower = term.ToLowerInvariant();
+            string termLower = terms[i];
+            string originalTerm = originalTerms[i];
             bool isNgramTerm = IsNgramSearchable(termLower);
-            bool isCyrillic = term.Any(c =>
-                (c >= 'а' && c <= 'я') || (c >= 'А' && c <= 'Я') ||
-                c == 'і' || c == 'ї' || c == 'є' || c == 'ґ' ||
-                c == 'І' || c == 'Ї' || c == 'Є' || c == 'Ґ');
-            if (isNgramTerm && isCyrillic) {
+            if (isNgramTerm && ContainsCyrillic(termLower)) {
                 functions.Add(new {
                     filter = BuildNgramMatchQuery($"{primarySearchName}.ngram", termLower),
                     weight = 3000
@@ -312,6 +360,24 @@ public sealed class ElasticsearchProductSearchService : IElasticsearchProductSea
                     filter = BuildNgramMatchQuery($"{secondaryDesc}.ngram", termLower),
                     weight = 400
                 });
+                if (CyrillicLightStemmer.TryStem(termLower, out string stem)) {
+                    functions.Add(new {
+                        filter = BuildNgramMatchQuery($"{primarySearchName}.ngram", stem),
+                        weight = 1000
+                    });
+                    functions.Add(new {
+                        filter = BuildNgramMatchQuery($"{secondarySearchName}.ngram", stem),
+                        weight = 800
+                    });
+                    functions.Add(new {
+                        filter = BuildNgramMatchQuery($"{primaryDesc}.ngram", stem),
+                        weight = 150
+                    });
+                    functions.Add(new {
+                        filter = BuildNgramMatchQuery($"{secondaryDesc}.ngram", stem),
+                        weight = 100
+                    });
+                }
             } else if (isNgramTerm) {
                 functions.Add(new {
                     filter = BuildNgramMatchQuery("vendorCodeClean.ngram", termLower),
@@ -356,9 +422,8 @@ public sealed class ElasticsearchProductSearchService : IElasticsearchProductSea
                 // Size substring matching is intentionally limited to dimension-shaped terms.
                 // Leading wildcards across every ordinary name/vendor query force Elasticsearch
                 // to scan the size terms dictionary and make every new search substantially slower.
-                string originalTermLowerForSize = originalTerm.ToLowerInvariant();
                 functions.Add(new {
-                    filter = new { wildcard = new Dictionary<string, object> { ["size"] = new { value = $"*{originalTermLowerForSize}*", case_insensitive = true } } },
+                    filter = new { wildcard = new Dictionary<string, object> { ["size"] = new { value = $"*{originalTerm}*", case_insensitive = true } } },
                     weight = sizeWeight
                 });
 
@@ -372,65 +437,29 @@ public sealed class ElasticsearchProductSearchService : IElasticsearchProductSea
             }
         }
 
-        return new {
-            from = offset,
-            size = limit,
-            _source = SourceFields,
-            query = new {
-                function_score = new {
-                    query = new {
-                        @bool = new {
-                            must = mustClauses,
-                            filter = new[] {
-                                new { term = new { isForWeb = true } }
-                            }
-                        }
-                    },
-                    functions = functions,
-                    score_mode = "sum",
-                    boost_mode = "replace"
-                }
-            },
-            sort = new object[] {
-                "_score",
-                new Dictionary<string, object> { ["nameUA.keyword"] = new { order = "asc" } },
-                new { id = new { order = "asc" } }
-            }
-        };
+        return mustClauses;
     }
 
-    private static object BuildTermMatchQuery(string term, string locale, string originalTerm = null) {
+    private static bool ContainsCyrillic(string term) =>
+        term.Any(c => c is >= 'а' and <= 'я' or >= 'А' and <= 'Я'
+            or 'і' or 'ї' or 'є' or 'ґ' or 'І' or 'Ї' or 'Є' or 'Ґ');
+
+    private static object BuildTermMatchQuery(string term, string locale, string originalTerm) {
         // Each term can match in ANY of these fields (OR logic within term)
         // N-gram fields provide PATINDEX-like substring matching without broad wildcards.
         List<object> shouldClauses = new List<object>();
 
-        // Lowercase for case-insensitive matching
-        string termLower = term.ToLowerInvariant();
-        string originalTermLower = (originalTerm ?? term).ToLowerInvariant();
+        AddNgramFieldMatches(shouldClauses, term, locale);
+        if (CyrillicLightStemmer.TryStem(term, out string stem)) {
+            AddNgramFieldMatches(shouldClauses, stem, locale);
+        }
 
-        shouldClauses.Add(BuildNgramMatchQuery("vendorCodeClean.ngram", termLower));
-
-        shouldClauses.Add(BuildNgramMatchQuery("mainOriginalNumberClean.ngram", termLower));
-        shouldClauses.Add(BuildNgramMatchQuery("originalNumbersClean.ngram", termLower));
-
-        (string primaryName, string secondaryName) = locale == "uk"
-            ? ("searchNameUA", "searchName")
-            : ("searchName", "searchNameUA");
-        shouldClauses.Add(BuildNgramMatchQuery($"{primaryName}.ngram", termLower));
-        shouldClauses.Add(BuildNgramMatchQuery($"{secondaryName}.ngram", termLower));
-
-        (string primaryDesc, string secondaryDesc) = locale == "uk"
-            ? ("searchDescriptionUA", "searchDescription")
-            : ("searchDescription", "searchDescriptionUA");
-        shouldClauses.Add(BuildNgramMatchQuery($"{primaryDesc}.ngram", termLower));
-        shouldClauses.Add(BuildNgramMatchQuery($"{secondaryDesc}.ngram", termLower));
-
-        if (IsDimensionSearchTerm(originalTermLower)) {
+        if (IsDimensionSearchTerm(originalTerm)) {
             // Preserve substring semantics for explicit dimensions without penalizing
             // ordinary product-name, OEM, and vendor-code searches.
-            shouldClauses.Add(new { wildcard = new Dictionary<string, object> { ["size"] = new { value = $"*{originalTermLower}*", case_insensitive = true } } });
+            shouldClauses.Add(new { wildcard = new Dictionary<string, object> { ["size"] = new { value = $"*{originalTerm}*", case_insensitive = true } } });
 
-            string termClean = Regex.Replace(termLower, @"[^a-z0-9а-яіїєґ]", "");
+            string termClean = Regex.Replace(term, @"[^a-z0-9а-яіїєґ]", "");
             if (!string.IsNullOrEmpty(termClean)) {
                 shouldClauses.Add(new { wildcard = new Dictionary<string, object> { ["sizeClean"] = new { value = $"*{termClean}*" } } });
             }
@@ -442,6 +471,25 @@ public sealed class ElasticsearchProductSearchService : IElasticsearchProductSea
                 minimum_should_match = 1
             }
         };
+    }
+
+    private static void AddNgramFieldMatches(List<object> clauses, string term, string locale) {
+        clauses.Add(BuildNgramMatchQuery("vendorCodeClean.ngram", term));
+
+        clauses.Add(BuildNgramMatchQuery("mainOriginalNumberClean.ngram", term));
+        clauses.Add(BuildNgramMatchQuery("originalNumbersClean.ngram", term));
+
+        (string primaryName, string secondaryName) = locale == "uk"
+            ? ("searchNameUA", "searchName")
+            : ("searchName", "searchNameUA");
+        clauses.Add(BuildNgramMatchQuery($"{primaryName}.ngram", term));
+        clauses.Add(BuildNgramMatchQuery($"{secondaryName}.ngram", term));
+
+        (string primaryDesc, string secondaryDesc) = locale == "uk"
+            ? ("searchDescriptionUA", "searchDescription")
+            : ("searchDescription", "searchDescriptionUA");
+        clauses.Add(BuildNgramMatchQuery($"{primaryDesc}.ngram", term));
+        clauses.Add(BuildNgramMatchQuery($"{secondaryDesc}.ngram", term));
     }
 
     private static bool IsNgramSearchable(string term) => term.Length >= MinNgramSearchTermLength;
@@ -472,15 +520,18 @@ public sealed class ElasticsearchProductSearchService : IElasticsearchProductSea
 
     private static object BuildShortTermMatchQuery(string term, string originalTerm) {
         string codePrefix = NumberNormalizer.FoldLookalikes(term);
-        string wordPrefix = new string(originalTerm.ToLowerInvariant().Where(char.IsLetterOrDigit).ToArray());
+        string wordPrefix = new string(originalTerm.Where(char.IsLetterOrDigit).ToArray());
         List<object> shouldClauses = [
             new { prefix = new Dictionary<string, object> { ["vendorCodeClean"] = codePrefix } },
             new { prefix = new Dictionary<string, object> { ["mainOriginalNumberClean"] = codePrefix } },
-            new { prefix = new Dictionary<string, object> { ["originalNumbersClean"] = codePrefix } }
+            new { prefix = new Dictionary<string, object> { ["originalNumbersClean"] = codePrefix } },
+            new { prefix = new Dictionary<string, object> { ["sizeClean"] = codePrefix } }
         ];
-        if (wordPrefix.Length > 0) {
-            shouldClauses.Add(new { prefix = new Dictionary<string, object> { ["nameUA"] = wordPrefix } });
-            shouldClauses.Add(new { prefix = new Dictionary<string, object> { ["name"] = wordPrefix } });
+        foreach (string prefix in new[] { wordPrefix, codePrefix, NumberNormalizer.UnfoldLookalikes(codePrefix) }
+                     .Where(value => value.Length > 0)
+                     .Distinct(StringComparer.Ordinal)) {
+            shouldClauses.Add(new { prefix = new Dictionary<string, object> { ["nameUA"] = prefix } });
+            shouldClauses.Add(new { prefix = new Dictionary<string, object> { ["name"] = prefix } });
         }
 
         return new {
@@ -503,6 +554,7 @@ public sealed class ElasticsearchProductSearchService : IElasticsearchProductSea
         return new {
             from = offset,
             size = limit,
+            timeout = SearchTimeout,
             _source = SourceFields,
             query = new {
                 function_score = new {
@@ -571,73 +623,38 @@ public sealed class ElasticsearchProductSearchService : IElasticsearchProductSea
         return term.Contains('=') || DimensionSeparatorRegex.IsMatch(term);
     }
 
-    private static object BuildMatchAllQuery(int limit, int offset) {
-        return new {
-            from = offset,
-            size = limit,
-            _source = SourceFields,
-            query = new {
-                @bool = new {
-                    filter = new[] {
-                        new { term = new { isForWeb = true } }
-                    }
-                }
-            },
-            sort = new object[] {
-                new { available = new { order = "desc" } },
-                new { availableQtyUk = new { order = "desc" } }
-            }
-        };
-    }
-
     private async Task<SearchResult> ExecuteSearchAsync(object query, CancellationToken ct) {
         byte[] json = JsonSerializer.SerializeToUtf8Bytes(query, JsonOptions);
         ByteArrayContent content = new ByteArrayContent(json);
         content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
 
-        HttpResponseMessage response = await _http.PostAsync($"{_settings.IndexName}/_search", content, ct);
+        HttpResponseMessage response;
+        try {
+            response = await _http.PostAsync($"{_settings.IndexName}/_search", content, ct);
+        } catch (HttpRequestException exception) {
+            throw new SearchBackendUnavailableException("Elasticsearch is unreachable.", exception);
+        } catch (TaskCanceledException exception) when (!ct.IsCancellationRequested) {
+            throw new SearchBackendUnavailableException("Elasticsearch did not answer in time.", exception);
+        }
 
         if (!response.IsSuccessStatusCode) {
             string error = await response.Content.ReadAsStringAsync(ct);
-            _log.LogError("Elasticsearch search failed: {Error}", error);
-            return new SearchResult([], 0, 0);
+            _log.LogWarning(
+                "Elasticsearch search failed with HTTP {StatusCode}: {Error}",
+                (int)response.StatusCode,
+                error);
+            throw new SearchBackendUnavailableException(
+                $"Elasticsearch rejected the search with HTTP {(int)response.StatusCode}.");
         }
 
         await using Stream responseStream = await response.Content.ReadAsStreamAsync(ct);
         using JsonDocument doc = await JsonDocument.ParseAsync(responseStream, cancellationToken: ct);
         JsonElement root = doc.RootElement;
 
-        int took = root.GetProperty("took").GetInt32();
-        int total = root.GetProperty("hits").GetProperty("total").GetProperty("value").GetInt32();
-        JsonElement hits = root.GetProperty("hits").GetProperty("hits");
-
-        List<long> ids = new List<long>();
-        foreach (JsonElement hit in hits.EnumerateArray()) {
-            if (hit.TryGetProperty("_source", out JsonElement source) &&
-                source.TryGetProperty("id", out JsonElement idProp)) {
-                ids.Add(idProp.GetInt64());
-            }
+        if (root.TryGetProperty("timed_out", out JsonElement timedOut) && timedOut.ValueKind == JsonValueKind.True) {
+            throw new SearchBackendUnavailableException(
+                $"Elasticsearch did not finish the search within {SearchTimeout}.");
         }
-
-        return new SearchResult(ids, total, took);
-    }
-
-    private async Task<SearchResultWithDocs> ExecuteSearchWithDocsAsync(object query, CancellationToken ct) {
-        byte[] json = JsonSerializer.SerializeToUtf8Bytes(query, JsonOptions);
-        ByteArrayContent content = new ByteArrayContent(json);
-        content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
-
-        HttpResponseMessage response = await _http.PostAsync($"{_settings.IndexName}/_search", content, ct);
-
-        if (!response.IsSuccessStatusCode) {
-            string error = await response.Content.ReadAsStringAsync(ct);
-            _log.LogError("Elasticsearch search failed: {Error}", error);
-            return new SearchResultWithDocs([], 0, 0);
-        }
-
-        await using Stream responseStream = await response.Content.ReadAsStreamAsync(ct);
-        using JsonDocument doc = await JsonDocument.ParseAsync(responseStream, cancellationToken: ct);
-        JsonElement root = doc.RootElement;
 
         int took = root.GetProperty("took").GetInt32();
         int total = root.GetProperty("hits").GetProperty("total").GetProperty("value").GetInt32();
@@ -651,7 +668,7 @@ public sealed class ElasticsearchProductSearchService : IElasticsearchProductSea
             }
         }
 
-        return new SearchResultWithDocs(documents, total, took);
+        return new SearchResult(documents, total, took);
     }
 
     private static ProductSearchDocument ParseDocument(JsonElement source) {
@@ -720,12 +737,17 @@ public sealed class ElasticsearchProductSearchService : IElasticsearchProductSea
         return result;
     }
 
-    private static string EscapeElasticsearchQuery(string query) {
-        return SpecialCharsRegex.Replace(query, @"\$0");
-    }
+    private sealed record SearchResult(List<ProductSearchDocument> Documents, int Total, int TookMs);
 
-    private sealed record SearchResult(List<long> Ids, int Total, int TookMs);
-    private sealed record SearchResultWithDocs(List<ProductSearchDocument> Documents, int Total, int TookMs);
+    private sealed record SearchPlan(IReadOnlyList<SearchTermGroup> Groups, bool RequireShortTerms) {
+        public string Signature { get; } =
+            string.Join('|', Groups.Select(group => string.Join(' ', group.Terms.Select(term => term.Text))))
+            + (RequireShortTerms && Groups.Any(HasRequiredShortTerm) ? "!" : string.Empty);
+
+        private static bool HasRequiredShortTerm(SearchTermGroup group) =>
+            group.Terms.Any(term => term.Text.Length == RequiredShortTermLength && !IsDimensionSearchTerm(term.Original))
+            && group.Terms.Any(term => IsNgramSearchable(term.Text) || IsDimensionSearchTerm(term.Original));
+    }
 }
 
 public sealed class ElasticsearchDebugResult {
