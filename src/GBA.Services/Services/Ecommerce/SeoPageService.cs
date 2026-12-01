@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Data;
 using System.IO;
@@ -119,11 +120,11 @@ public sealed class SeoPageService : ISeoPageService {
 
             List<SeoPage> seoPages = pageRepository.GetAll(locale);
 
-            pageModel.HomePage = seoPages.ElementAtOrDefault(0);
-            pageModel.ProductsPage = seoPages.ElementAtOrDefault(1);
-            pageModel.AboutCompanyPage = seoPages.ElementAtOrDefault(2);
-            pageModel.PhotoGalleryPage = seoPages.ElementAtOrDefault(3);
-            pageModel.ContactsPage = seoPages.ElementAtOrDefault(4);
+            pageModel.HomePage = PageNamed(seoPages, nameof(FullSeoPageModel.HomePage));
+            pageModel.ProductsPage = PageNamed(seoPages, nameof(FullSeoPageModel.ProductsPage));
+            pageModel.AboutCompanyPage = PageNamed(seoPages, nameof(FullSeoPageModel.AboutCompanyPage));
+            pageModel.PhotoGalleryPage = PageNamed(seoPages, nameof(FullSeoPageModel.PhotoGalleryPage));
+            pageModel.ContactsPage = PageNamed(seoPages, nameof(FullSeoPageModel.ContactsPage));
 
             pageModel.EcommerceContactsList = contactsRepository.GetAll();
             pageModel.EcommerceContactInfo = contactInfoRepository.GetLast(locale);
@@ -140,5 +141,9 @@ public sealed class SeoPageService : ISeoPageService {
             };
 
             return Task.FromResult(pageModel);
+    }
+
+    private static SeoPage PageNamed(IEnumerable<SeoPage> pages, string name) {
+        return pages.FirstOrDefault(page => string.Equals(page.PageName, name, StringComparison.Ordinal));
     }
 }

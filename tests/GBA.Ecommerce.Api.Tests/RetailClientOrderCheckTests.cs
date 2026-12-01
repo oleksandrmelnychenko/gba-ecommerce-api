@@ -125,7 +125,7 @@ public sealed class RetailClientOrderCheckTests {
         OrderItem remainingItem = Assert.Single(remainingItems);
         Assert.Equal(11, remainingItem.Product.Id);
         Assert.Equal("Продукт MISSING відсутній на складі;", unavailableInfo);
-        retailClientRepository.Verify(repository => repository.Update(client), Times.Once);
+        retailClientRepository.Verify(repository => repository.Update(It.IsAny<RetailClient>()), Times.Never);
     }
 
     private static ClientService CreateService(

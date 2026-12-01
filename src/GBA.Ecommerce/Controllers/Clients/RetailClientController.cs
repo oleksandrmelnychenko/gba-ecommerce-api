@@ -56,9 +56,11 @@ public sealed class RetailClientController(
 
         (RetailClient client, string unavailableItems) = await clientService.GetRetailClientByNetIdCheckOrderItems(netId);
 
-        return Ok(SuccessResponseBody((RetailClientCartView.From(client), unavailableItems)));
+        return Ok(SuccessResponseBody(new RetailClientOrderCheckView(RetailClientCartView.From(client), unavailableItems)));
     }
 }
+
+public sealed record RetailClientOrderCheckView(RetailClientCartView Item1, string Item2);
 
 public sealed record RetailClientCartView(Guid NetUid, string ShoppingCartJson) {
     public static RetailClientCartView From(RetailClient client) {

@@ -16,10 +16,45 @@ namespace GBA.Ecommerce.Api.Tests;
 public sealed class SeoPageServiceTests {
     [Fact]
     public async Task Incomplete_locale_returns_available_pages_without_throwing() {
-        const string locale = "uk";
-        SeoPage homePage = new() { PageName = "Home" };
-        SeoPage productsPage = new() { PageName = "Products" };
+        SeoPage homePage = new() { PageName = "HomePage" };
+        SeoPage productsPage = new() { PageName = "ProductsPage" };
 
+        FullSeoPageModel result = await CreateService(homePage, productsPage).GetAll(Locale);
+
+        Assert.Same(homePage, result.HomePage);
+        Assert.Same(productsPage, result.ProductsPage);
+        Assert.Null(result.AboutCompanyPage);
+        Assert.Null(result.PhotoGalleryPage);
+        Assert.Null(result.ContactsPage);
+    }
+
+    [Fact]
+    public async Task Pages_are_matched_by_name_whatever_order_and_extra_rows_the_table_holds() {
+        SeoPage stray = new() { PageName = "PageNameUkraine1" };
+        SeoPage homePage = new() { PageName = "HomePage" };
+        SeoPage productsPage = new() { PageName = "ProductsPage" };
+        SeoPage aboutCompanyPage = new() { PageName = "AboutCompanyPage" };
+        SeoPage photoGalleryPage = new() { PageName = "PhotoGalleryPage" };
+        SeoPage contactsPage = new() { PageName = "ContactsPage" };
+
+        FullSeoPageModel result = await CreateService(
+            stray,
+            contactsPage,
+            homePage,
+            photoGalleryPage,
+            productsPage,
+            aboutCompanyPage).GetAll(Locale);
+
+        Assert.Same(homePage, result.HomePage);
+        Assert.Same(productsPage, result.ProductsPage);
+        Assert.Same(aboutCompanyPage, result.AboutCompanyPage);
+        Assert.Same(photoGalleryPage, result.PhotoGalleryPage);
+        Assert.Same(contactsPage, result.ContactsPage);
+    }
+
+    private const string Locale = "uk";
+
+    private static SeoPageService CreateService(params SeoPage[] pages) {
         Mock<IDbConnection> connection = new();
         Mock<IDbConnectionFactory> connectionFactory = new();
         connectionFactory
@@ -28,8 +63,8 @@ public sealed class SeoPageServiceTests {
 
         Mock<IEcommercePageRepository> pageRepository = new();
         pageRepository
-            .Setup(repository => repository.GetAll(locale))
-            .Returns(new List<SeoPage> { homePage, productsPage });
+            .Setup(repository => repository.GetAll(Locale))
+            .Returns(pages.ToList());
 
         Mock<IEcommerceAdminPanelRepositoriesFactory> ecommerceRepositoriesFactory = new();
         ecommerceRepositoriesFactory
@@ -50,18 +85,10 @@ public sealed class SeoPageServiceTests {
             .Setup(factory => factory.NewPaymentRegisterRepository(connection.Object))
             .Returns(Mock.Of<IPaymentRegisterRepository>());
 
-        SeoPageService service = new(
+        return new SeoPageService(
             connectionFactory.Object,
             ecommerceRepositoriesFactory.Object,
             Mock.Of<IPricingRepositoriesFactory>(),
             paymentRepositoriesFactory.Object);
-
-        FullSeoPageModel result = await service.GetAll(locale);
-
-        Assert.Same(homePage, result.HomePage);
-        Assert.Same(productsPage, result.ProductsPage);
-        Assert.Null(result.AboutCompanyPage);
-        Assert.Null(result.PhotoGalleryPage);
-        Assert.Null(result.ContactsPage);
     }
 }

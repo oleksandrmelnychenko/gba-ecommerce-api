@@ -73,7 +73,7 @@ public sealed class RetailClientControllerTests {
         RetailClientCartView cart = Assert.IsType<RetailClientCartView>(getResponse.Body);
         Assert.Equal(netId, cart.NetUid);
         Assert.Equal("[]", cart.ShoppingCartJson);
-        Assert.Equal((cart, string.Empty), checkResponse.Body);
+        Assert.Equal(new RetailClientOrderCheckView(cart, string.Empty), checkResponse.Body);
         string json = JsonSerializer.Serialize(getResponse.Body);
         Assert.DoesNotContain("Guest Buyer", json, StringComparison.Ordinal);
         Assert.DoesNotContain("+380501234567", json, StringComparison.Ordinal);

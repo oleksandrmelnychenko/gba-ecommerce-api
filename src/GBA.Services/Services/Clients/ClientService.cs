@@ -204,8 +204,6 @@ public sealed class ClientService : IClientService {
 
             client.ShoppingCartJson = JsonSerializer.Serialize(anyOrderItems);
 
-            retailClientRepository.Update(client);
-
             return Task.FromResult((client, notHaveOrderItemsInfo));
     }
 
