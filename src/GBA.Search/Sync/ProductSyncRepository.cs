@@ -52,7 +52,6 @@ public interface IProductSyncRepository {
 /// </summary>
 public sealed class ProductSyncRepository(Func<IDbConnection> connectionFactory)
     : IProductSyncRepository {
-    internal const int SqlParameterBatchSize = 2000;
     internal const string MissingRetailConfigurationSignature = "missing";
 
     internal static string ToRetailConfigurationSignature(string? signature) =>
@@ -190,11 +189,8 @@ WHERE d.database_id = DB_ID()";
         return fingerprint ?? string.Empty;
     }
 
-    internal static IEnumerable<long[]> PartitionProductIds(IReadOnlyCollection<long> ids) {
-        return ids
-            .Distinct()
-            .Chunk(SqlParameterBatchSize);
-    }
+    internal static string SerializeIds(IEnumerable<long> ids) =>
+        "[" + string.Join(',', ids.Distinct()) + "]";
 
     public async Task<List<ProductSyncData>> GetAllProductsAsync() {
         using IDbConnection connection = connectionFactory();
@@ -516,15 +512,9 @@ ORDER BY p.ID";
         return ids.ToList();
     }
 
-    public async Task<List<ProductSyncData>> GetProductsByIdsAsync(IReadOnlyCollection<long> ids) {
-        if (ids.Count == 0) return new List<ProductSyncData>();
-
-        using IDbConnection connection = connectionFactory();
-        connection.Open();
-
-        const string sql = @"
+    internal const string ProductsByIdsSql = @"
 ;WITH ChangedProductIds AS (
-    SELECT p.ID FROM Product p WHERE p.Deleted = 0 AND p.ID IN @Ids
+    SELECT p.ID FROM (SELECT DISTINCT CAST([value] AS bigint) AS ID FROM OPENJSON(@IdsJson)) ids INNER JOIN Product p ON p.ID = ids.ID WHERE p.Deleted = 0
 ),
 RetailConfiguration AS (
     SELECT TOP (1)
@@ -637,17 +627,17 @@ LEFT JOIN Pricing pricing ON pricing.ID = rc.PricingId AND pricing.Deleted = 0
 WHERE p.Deleted = 0
 ORDER BY p.ID";
 
-        List<ProductSyncData> products = [];
-        foreach (long[] batch in PartitionProductIds(ids)) {
-            IEnumerable<ProductSyncData> batchProducts = await connection.QueryAsync<ProductSyncData>(
-                sql,
-                new { Ids = batch },
-                commandTimeout: 120);
-            products.AddRange(batchProducts);
-        }
+    public async Task<List<ProductSyncData>> GetProductsByIdsAsync(IReadOnlyCollection<long> ids) {
+        if (ids.Count == 0) return new List<ProductSyncData>();
 
-        products.Sort((left, right) => left.Id.CompareTo(right.Id));
-        return products;
+        using IDbConnection connection = connectionFactory();
+        connection.Open();
+
+        IEnumerable<ProductSyncData> products = await connection.QueryAsync<ProductSyncData>(
+            ProductsByIdsSql,
+            new { IdsJson = new DbString { Value = SerializeIds(ids), Length = -1 } },
+            commandTimeout: 120);
+        return products.AsList();
     }
 
     public async Task<List<long>> GetDeletedProductIdsAsync(DateTime since) {
@@ -663,34 +653,29 @@ WHERE p.Deleted = 1 AND p.Updated > @Since";
         return ids.AsList();
     }
 
+    internal const string OriginalNumbersByProductIdsSql = @"
+SELECT
+    pon.ProductID,
+    on_.Number
+FROM (SELECT DISTINCT CAST([value] AS bigint) AS ID FROM OPENJSON(@IdsJson)) ids
+INNER JOIN ProductOriginalNumber pon ON pon.ProductID = ids.ID AND pon.Deleted = 0
+INNER JOIN OriginalNumber on_ ON on_.ID = pon.OriginalNumberID";
+
     public async Task<Dictionary<long, List<string>>> GetOriginalNumbersForProductsAsync(IEnumerable<long> productIds) {
-        List<long> productIdsList = productIds as List<long> ?? productIds.ToList();
-        if (productIdsList.Count == 0) return new Dictionary<long, List<string>>();
+        string idsJson = SerializeIds(productIds);
+        Dictionary<long, List<string>> result = new Dictionary<long, List<string>>();
+        if (idsJson.Length == 2) return result;
 
         using IDbConnection connection = connectionFactory();
         connection.Open();
 
-        const string sql = @"
-SELECT
-    pon.ProductID,
-    on_.Number
-FROM ProductOriginalNumber pon
-INNER JOIN OriginalNumber on_ ON on_.ID = pon.OriginalNumberID
-WHERE pon.Deleted = 0
-  AND pon.ProductID IN @ProductIds";
+        IEnumerable<(long ProductId, string Number)> rows = await connection.QueryAsync<(long ProductId, string Number)>(
+            OriginalNumbersByProductIdsSql,
+            new { IdsJson = new DbString { Value = idsJson, Length = -1 } },
+            commandTimeout: 120);
 
-        Dictionary<long, List<string>> result = new Dictionary<long, List<string>>();
-
-        const int batchSize = 2000;
-        for (int i = 0; i < productIdsList.Count; i += batchSize) {
-            List<long> batch = productIdsList.Skip(i).Take(batchSize).ToList();
-
-            IEnumerable<(long ProductId, string Number)> rows = await connection.QueryAsync<(long ProductId, string Number)>(
-                sql, new { ProductIds = batch });
-
-            foreach ((long productId, string number) in rows) {
-                AppendOriginalNumber(result, productId, number);
-            }
+        foreach ((long productId, string number) in rows) {
+            AppendOriginalNumber(result, productId, number);
         }
 
         return result;

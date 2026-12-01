@@ -930,7 +930,7 @@ public sealed partial class ElasticsearchSyncSafetyTests {
     }
 
     [Fact]
-    public async Task IncrementalSync_ChangedRetailConfiguration_ReindexesEveryLiveProductOnce() {
+    public async Task IncrementalSync_ChangedRetailConfiguration_RebuildsThroughTheAliasSwap() {
         TestProductSyncRepository repository = new() {
             LiveIds = [10, 11, 12],
             RetailSignature = "retail-b",
@@ -941,20 +941,26 @@ public sealed partial class ElasticsearchSyncSafetyTests {
             SourceFingerprint = repository.Fingerprint,
             RetailSignature = "retail-a"
         };
+        TestElasticsearchIndexService index = new() { IndexedIds = repository.LiveIds };
         ElasticsearchSyncService service = CreateSyncService(
             repository,
             state,
             new TestSearchCacheInvalidator(),
             new CollectingLogger<ElasticsearchSyncService>(),
-            maxRetries: 0);
+            maxRetries: 0,
+            index: index);
 
         SyncResult first = await service.IncrementalSyncAsync();
         SyncResult second = await service.IncrementalSyncAsync();
 
-        Assert.Equal(3, first.DocumentsIndexed);
-        Assert.Equal(0, second.DocumentsIndexed);
+        Assert.True(first.Success, first.Error);
+        Assert.True(second.Success, second.Error);
+        Assert.Equal(1, repository.AllProductsCalls);
+        Assert.Equal(1, index.CreateCalls);
+        Assert.Equal(0, repository.LiveIdCalls);
+        Assert.Equal(0, repository.ProductsByIdsCalls);
+        Assert.Equal(1, repository.ChangedCalls);
         Assert.Equal("retail-b", state.RetailSignature);
-        Assert.Equal(0, repository.AllProductsCalls);
     }
 
     [Fact]
@@ -1132,9 +1138,11 @@ public sealed partial class ElasticsearchSyncSafetyTests {
         public Queue<Exception> FingerprintErrors { get; } = new();
         public int FingerprintReads { get; private set; }
 
+        public List<ProductSyncData> AllProducts { get; set; } = [];
+
         public Task<List<ProductSyncData>> GetAllProductsAsync() {
             AllProductsCalls++;
-            return Task.FromResult(new List<ProductSyncData>());
+            return Task.FromResult(AllProducts.ToList());
         }
 
         public Task<List<long>> GetChangedProductIdsAsync(DateTime since) {
@@ -1163,18 +1171,26 @@ public sealed partial class ElasticsearchSyncSafetyTests {
         public Task<string> GetRetailConfigurationSignatureAsync() =>
             Task.FromResult(RetailSignature);
 
+        public int ProductsByIdsCalls { get; private set; }
+
         public Task<List<ProductSyncData>> GetProductsByIdsAsync(
-            IReadOnlyCollection<long> ids) =>
-            GetProductsByIds(ids);
+            IReadOnlyCollection<long> ids) {
+            ProductsByIdsCalls++;
+            return GetProductsByIds(ids);
+        }
 
         public Task<List<long>> GetDeletedProductIdsAsync(DateTime since) {
             DeletedCalls++;
             return GetDeletedProductIds(since);
         }
 
+        public List<int> OriginalNumberLookups { get; } = [];
+
         public Task<Dictionary<long, List<string>>> GetOriginalNumbersForProductsAsync(
-            IEnumerable<long> productIds) =>
-            Task.FromResult(new Dictionary<long, List<string>>());
+            IEnumerable<long> productIds) {
+            OriginalNumberLookups.Add(productIds.Count());
+            return Task.FromResult(new Dictionary<long, List<string>>());
+        }
     }
 
     private sealed class TestSearchSyncStateStore : ISearchSyncStateStore {

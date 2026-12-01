@@ -174,30 +174,12 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
             int totalIndexed = 0;
             bool swapped = false;
             try {
-                // Fetch all products
                 List<ProductSyncData> products = await _repository.GetAllProductsAsync();
                 _log.LogInformation("Fetched {Count} products from SQL", products.Count);
 
-                List<long> productIds = products.Select(p => p.Id).ToList();
-                Dictionary<long, List<string>> originalNumbers = await _repository.GetOriginalNumbersForProductsAsync(productIds);
-                _log.LogInformation("Fetched original numbers for {Count} products", originalNumbers.Count);
-
-                // Index in batches into the new index
-                List<ProductDocument> batch = new List<ProductDocument>(_syncSettings.BatchSize);
-
-                foreach (ProductSyncData product in products) {
-                    ProductDocument doc = CreateDocument(product, originalNumbers.GetValueOrDefault(product.Id));
-                    batch.Add(doc);
-
-                    if (batch.Count >= _syncSettings.BatchSize) {
-                        totalIndexed += await BulkIndexAsync(batch, ct, newIndex);
-                        batch.Clear();
-                        _log.LogDebug("Indexed batch, total: {Total}", totalIndexed);
-                    }
-                }
-
-                if (batch.Count > 0) {
-                    totalIndexed += await BulkIndexAsync(batch, ct, newIndex);
+                foreach (ProductSyncData[] batch in PartitionBulkItems(products, _syncSettings.BatchSize)) {
+                    totalIndexed += await BulkIndexAsync(await CreateDocumentsAsync(batch), ct, newIndex);
+                    _log.LogDebug("Indexed batch, total: {Total}", totalIndexed);
                 }
 
                 // Re-enable normal near-real-time refreshes before exposing the new index.
@@ -360,25 +342,23 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
             await _state.SetMarkerAsync(SearchSyncMarkers.SourceDatabase, sourceFingerprint, ct);
         }
 
+        string retailSignature = await ReadRetailConfigurationSignatureAsync();
+        string? indexedRetailSignature = await _state.GetMarkerAsync(SearchSyncMarkers.RetailConfiguration, ct);
+        if (indexedRetailSignature is not null
+            && !string.Equals(indexedRetailSignature, retailSignature, StringComparison.Ordinal)
+            && await TryForcedFullRebuildAsync(
+                "Retail storage configuration changed; every document depends on it",
+                ct) is { } retailRebuild) {
+            return retailRebuild;
+        }
+
         await _gate.WaitAsync(ct);
         SearchSyncActivity.MarkStarted(DateTime.UtcNow);
         Stopwatch sw = Stopwatch.StartNew();
         try {
             DateTime since = watermark.AddSeconds(-WatermarkOverlapSeconds);
 
-            // Lightweight change detection (ids only), then reuse the fast by-ids reindex
-            // path — avoids the heavy "all fields for all changed products" projection.
-            string retailSignature = await ReadRetailConfigurationSignatureAsync();
-            string? indexedRetailSignature = await _state.GetMarkerAsync(SearchSyncMarkers.RetailConfiguration, ct);
-            bool retailConfigurationChanged = indexedRetailSignature is not null
-                                              && !string.Equals(indexedRetailSignature, retailSignature, StringComparison.Ordinal);
-            if (retailConfigurationChanged) {
-                _log.LogInformation("Retail pricing/storage configuration changed - reindexing every product");
-            }
-
-            List<long> changedIds = retailConfigurationChanged
-                ? await _repository.GetLiveProductIdsAsync()
-                : await _repository.GetChangedProductIdsAsync(since);
+            List<long> changedIds = await _repository.GetChangedProductIdsAsync(since);
             List<long> deletedIds = await _repository.GetDeletedProductIdsAsync(since);
 
             HashSet<long> ids = new(changedIds);
@@ -393,7 +373,7 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
             if (indexed > 0 || deleted > 0) {
                 await _cacheInvalidator.InvalidateProductsAsync(ct);
             }
-            if (!string.Equals(indexedRetailSignature, retailSignature, StringComparison.Ordinal)) {
+            if (indexedRetailSignature is null) {
                 await _state.SetMarkerAsync(SearchSyncMarkers.RetailConfiguration, retailSignature, ct);
             }
             await _state.SetWatermarkAsync(runStart, ct);
@@ -509,29 +489,29 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
     private async Task<(int indexed, int deleted)> IndexByIdsAsync(IReadOnlyCollection<long> productIds, CancellationToken ct) {
         if (productIds.Count == 0) return (0, 0);
 
-        List<ProductSyncData> products = await _repository.GetProductsByIdsAsync(productIds);
-        List<long> foundIds = products.Select(p => p.Id).ToList();
-        Dictionary<long, List<string>> originalNumbers = await _repository.GetOriginalNumbersForProductsAsync(foundIds);
-
-        List<ProductDocument> documents = products
-            .Select(p => CreateDocument(p, originalNumbers.GetValueOrDefault(p.Id)))
-            .ToList();
-
         int indexed = 0;
-        foreach (ProductDocument[] batch in PartitionBulkItems(documents, _syncSettings.BatchSize)) {
-            indexed += await BulkIndexAsync(batch, ct);
-        }
-
-        // Ids no longer present as live products are removed from the index.
-        HashSet<long> found = foundIds.ToHashSet();
-        List<long> missing = productIds.Where(id => !found.Contains(id)).ToList();
         int deleted = 0;
-        foreach (long[] batch in PartitionBulkItems(missing, _syncSettings.BatchSize)) {
-            deleted += await BulkDeleteAsync(batch, ct);
+        foreach (long[] chunk in PartitionBulkItems(productIds.Distinct().ToArray(), _syncSettings.BatchSize)) {
+            List<ProductSyncData> products = await _repository.GetProductsByIdsAsync(chunk);
+            indexed += await BulkIndexAsync(await CreateDocumentsAsync(products), ct);
+
+            HashSet<long> found = products.Select(p => p.Id).ToHashSet();
+            long[] missing = chunk.Where(id => !found.Contains(id)).ToArray();
+            deleted += await BulkDeleteAsync(missing, ct);
         }
 
         await RefreshAliasAsync(ct);
         return (indexed, deleted);
+    }
+
+    private async Task<List<ProductDocument>> CreateDocumentsAsync(IReadOnlyCollection<ProductSyncData> products) {
+        if (products.Count == 0) return [];
+
+        Dictionary<long, List<string>> originalNumbers =
+            await _repository.GetOriginalNumbersForProductsAsync(products.Select(p => p.Id).ToList());
+        return products
+            .Select(p => CreateDocument(p, originalNumbers.GetValueOrDefault(p.Id)))
+            .ToList();
     }
 
     private async Task<int> BulkIndexAsync(
