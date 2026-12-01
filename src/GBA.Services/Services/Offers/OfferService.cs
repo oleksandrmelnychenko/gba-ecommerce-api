@@ -225,6 +225,8 @@ public sealed class OfferService : IOfferService {
                 connection,
                 selectedOrderItems.Select(selection => selection.Item.Product?.Id ?? selection.Item.ProductId));
 
+            int orderedLines = 0;
+
             if (selectedOrderItems.Any()) {
                 List<OrderItem> offeredOrderItems = new();
 
@@ -242,9 +244,12 @@ public sealed class OfferService : IOfferService {
                             ).ToList();
 
                     if (productAvailabilities.Any()) {
+                        double sellableQuantity = productAvailabilities.Sum(a => Math.Max(0d, a.Amount));
+                        if (sellableQuantity <= 0d) continue;
+
                         orderItem.OrderedQty = orderItem.Qty;
 
-                        if (productAvailabilities.Sum(a => a.Amount) < orderItem.Qty) orderItem.Qty = productAvailabilities.Sum(a => a.Amount);
+                        if (sellableQuantity < orderItem.Qty) orderItem.Qty = sellableQuantity;
 
                         orderItem.FromOfferQty = fromOfferItem.Qty;
 
@@ -259,6 +264,7 @@ public sealed class OfferService : IOfferService {
 
                         orderItem.Id = orderItemRepository.Add(orderItem);
                         reservedOrderItemIds.Add(orderItem.Id);
+                        orderedLines++;
 
                         double toDecreaseQty = orderItem.Qty;
 
@@ -317,6 +323,7 @@ public sealed class OfferService : IOfferService {
                         orderItem.IsFromOffer = true;
 
                         orderItem.Id = orderItemRepository.Add(orderItem);
+                        orderedLines++;
                     }
                 }
 
@@ -324,6 +331,9 @@ public sealed class OfferService : IOfferService {
             } else {
                 offer.OfferProcessingStatus = OfferProcessingStatus.NotProcessed;
             }
+
+            if (orderedLines == 0 && (currentCart == null || !currentCart.OrderItems.Any()))
+                throw new CheckoutConflictException(CheckoutConflictException.OfferOutOfStockMessage);
 
             shoppingCartRepository.UpdateProcessingStatus(offer);
 

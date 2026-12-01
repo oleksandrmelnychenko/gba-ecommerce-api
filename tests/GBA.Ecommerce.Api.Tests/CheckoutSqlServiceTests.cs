@@ -837,6 +837,60 @@ public sealed class CheckoutSqlServiceTests(CheckoutSqlFixture fixture) {
         Assert.Null(ReadItem(ownerItem.NetUid).OrderId);
     }
 
+    [Fact]
+    public async Task Offer_acceptance_skips_a_line_with_no_sellable_stock_and_orders_the_rest() {
+        if (!Ready(out CheckoutScenario scenario)) return;
+
+        long stockedProductId = ScenarioProductId(scenario, 0);
+        long emptyProductId = ScenarioProductId(scenario, 1);
+        double emptyProductStock = PurchaseStock(emptyProductId, scenario);
+        (Guid offerNetUid, Guid stockedLineNetUid) = CreateOffer(scenario, stockedProductId, 2);
+        Guid emptyLineNetUid = AddOfferLine(offerNetUid, emptyProductId, 4);
+        long lineWatermark = LatestOrderItemId();
+        ClientShoppingCart selection = OfferSelection(offerNetUid, stockedLineNetUid, 2);
+        selection.OrderItems.Add(new OrderItem { NetUid = emptyLineNetUid, Qty = 4 });
+
+        SetPurchaseStock(emptyProductId, scenario, -3);
+        try {
+            CheckoutResult result = await NewOfferService().GenerateNewOrderAndSaleFromOffer(
+                selection, scenario.ClientNetUid, false, NewAttempt());
+
+            StoredLine ordered = Assert.Single(LinesCreatedSince(lineWatermark, stockedProductId));
+            Assert.Equal(SaleOrderId(result.Sale.Id), ordered.OrderId);
+            Assert.Equal(2d, ordered.Qty);
+            Assert.Empty(LinesCreatedSince(lineWatermark, emptyProductId));
+            Assert.Equal(-3d, PurchaseStock(emptyProductId, scenario));
+        } finally {
+            SetPurchaseStock(emptyProductId, scenario, emptyProductStock);
+        }
+    }
+
+    [Fact]
+    public async Task Offer_acceptance_with_nothing_sellable_is_rejected_and_leaves_the_offer_open() {
+        if (!Ready(out CheckoutScenario scenario)) return;
+
+        long productId = ScenarioProductId(scenario, 1);
+        double stockBefore = PurchaseStock(productId, scenario);
+        (Guid offerNetUid, Guid offerItemNetUid) = CreateOffer(scenario, productId, 4);
+        Watermark watermark = CurrentWatermark();
+        long lineWatermark = LatestOrderItemId();
+
+        foreach (double stock in new[] { 0d, -3d }) {
+            SetPurchaseStock(productId, scenario, stock);
+            try {
+                await Assert.ThrowsAsync<CheckoutConflictException>(() =>
+                    NewOfferService().GenerateNewOrderAndSaleFromOffer(
+                        OfferSelection(offerNetUid, offerItemNetUid, 4), scenario.ClientNetUid, false, NewAttempt()));
+            } finally {
+                SetPurchaseStock(productId, scenario, stockBefore);
+            }
+        }
+
+        Assert.False(OfferProcessed(offerNetUid));
+        Assert.Equal(0, OrdersCreatedSince(scenario, watermark));
+        Assert.Empty(LinesCreatedSince(lineWatermark, productId));
+    }
+
     private static async Task<T[]> SettleSameKeyRace<T>(IEnumerable<Task<T>> submissions) {
         Task<T>[] tasks = submissions.ToArray();
         await Task.WhenAll(tasks.Select(task => task.ContinueWith(_ => { })));
@@ -1354,6 +1408,7 @@ public sealed class CheckoutSqlServiceTests(CheckoutSqlFixture fixture) {
         return connection.Query<long>("""
             SELECT TOP (10) pa.ProductID
             FROM dbo.ProductAvailability pa
+            JOIN dbo.Organization o ON o.ID = @OrganizationId AND o.StorageID = pa.StorageID
             JOIN dbo.Storage s ON s.ID = pa.StorageID
             JOIN dbo.Product p ON p.ID = pa.ProductID AND p.Deleted = 0
             WHERE pa.Deleted = 0 AND pa.Amount >= 20
