@@ -188,7 +188,7 @@ public sealed class OrdersController(
     [HttpPost]
     [AllowAnonymous]
     [AssignActionRoute(OrdersSegments.CALCULATE_TOTAL_PRICES)]
-    [EnableRateLimiting("checkout")]
+    [EnableRateLimiting("order-totals")]
     [Consumes("application/json")]
     [RequestSizeLimit(524288)]
     public async Task<IActionResult> CalculateTotalsForOrderAsync([FromBody] Order order) {
@@ -235,7 +235,7 @@ public sealed class OrdersController(
 
     [HttpPost]
     [AssignActionRoute(OrdersSegments.CALCULATE_TOTAL_PRICES_FOR_CHANGED_OFFER)]
-    [EnableRateLimiting("checkout")]
+    [EnableRateLimiting("order-totals")]
     [Consumes("application/json")]
     [RequestSizeLimit(524288)]
     public async Task<IActionResult> CalculateTotalsForOrderAsOfferAsync([FromBody] Order order) {

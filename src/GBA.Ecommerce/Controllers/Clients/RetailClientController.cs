@@ -13,13 +13,13 @@ using Microsoft.AspNetCore.RateLimiting;
 namespace GBA.Ecommerce.Controllers.Clients;
 
 [AssignControllerRoute(WebApiEnvironmnet.Current, WebApiVersion.ApiVersion1, ApplicationSegments.RetailClients)]
-[EnableRateLimiting("checkout")]
 public sealed class RetailClientController(
     IClientService clientService,
     IResponseFactory responseFactory) : WebApiControllerBase(responseFactory) {
     [HttpPost]
     [AllowAnonymous]
     [AssignActionRoute(RetailClientSegments.ADD_NEW)]
+    [EnableRateLimiting("checkout")]
     [Consumes("application/json")]
     [RequestSizeLimit(262144)]
     public async Task<IActionResult> AddTemporaryClient([FromBody] RetailClient retailClient) {
@@ -38,6 +38,7 @@ public sealed class RetailClientController(
     [HttpGet]
     [AllowAnonymous]
     [AssignActionRoute(RetailClientSegments.GET)]
+    [EnableRateLimiting("api")]
     public async Task<IActionResult> GetRetailClientByNetId([FromQuery] Guid netId) {
         if (netId.Equals(Guid.Empty))
             throw new ArgumentException("NetId cannot be empty.", nameof(netId));
@@ -48,6 +49,7 @@ public sealed class RetailClientController(
     [HttpGet]
     [AllowAnonymous]
     [AssignActionRoute(RetailClientSegments.GET_CHECK_ORDER_ITEM)]
+    [EnableRateLimiting("api")]
     public async Task<IActionResult> GetRetailClientByNetIdCheckOrderItems([FromQuery] Guid netId) {
         if (netId.Equals(Guid.Empty))
             throw new ArgumentException("NetId cannot be empty.", nameof(netId));

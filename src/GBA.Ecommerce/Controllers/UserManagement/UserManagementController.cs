@@ -32,7 +32,7 @@ public sealed class UserManagementController(
     [HttpPost]
     [AllowAnonymous]
     [AssignActionRoute(UserManagementSegments.SIGN_UP)]
-    [EnableRateLimiting("auth")]
+    [EnableRateLimiting("sign-up")]
     [Consumes("application/json")]
     [RequestSizeLimit(131072)]
     public async Task<IActionResult> SignUp([FromBody] SignUpRequest request) {
@@ -79,7 +79,7 @@ public sealed class UserManagementController(
     [HttpPost]
     [AllowAnonymous]
     [AssignActionRoute(UserManagementSegments.GET_TOKEN)]
-    [EnableRateLimiting("auth")]
+    [EnableRateLimiting("login")]
     [Consumes("application/json")]
     [RequestSizeLimit(16384)]
     public async Task<IActionResult> GetTokenPostAsync([FromBody] LoginRequest request) {
@@ -114,7 +114,7 @@ public sealed class UserManagementController(
     [HttpPost]
     [AllowAnonymous]
     [AssignActionRoute(UserManagementSegments.REFRESH_TOKEN)]
-    [EnableRateLimiting("auth")]
+    [EnableRateLimiting("token-refresh")]
     [Consumes("application/json")]
     [RequestSizeLimit(8192)]
     public async Task<IActionResult> RefreshTokenAsync([FromBody] RefreshTokenRequest request) {
@@ -156,7 +156,7 @@ public sealed class UserManagementController(
     [HttpGet]
     [AllowAnonymous]
     [AssignActionRoute(UserManagementSegments.IS_EMAIL_AVAILABLE)]
-    [EnableRateLimiting("auth")]
+    [EnableRateLimiting("email-check")]
     public async Task<IActionResult> CheckIsEmailAvaliable([FromQuery] string email) {
         bool isEmailValid = emailValidationService.IsEmailValid(email);
 

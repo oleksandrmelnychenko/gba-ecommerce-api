@@ -26,6 +26,20 @@ public sealed class RateLimitPartitionTests {
         Assert.Equal("198.51.100.9", Startup.GetClientPartitionKey(Request("198.51.100.9", ("X-Forwarded-For", "203.0.113.7"))));
     }
 
+    [Theory]
+    [InlineData("netId")]
+    [InlineData("clientNetId")]
+    public void A_proxied_request_without_a_forwarded_address_cannot_choose_its_partition_with_a_query_identifier(
+        string key) {
+        HttpContext first = Request("172.19.0.8");
+        first.Request.QueryString = new QueryString($"?{key}={Guid.NewGuid()}");
+        HttpContext second = Request("172.19.0.8");
+        second.Request.QueryString = new QueryString($"?{key}={Guid.NewGuid()}");
+
+        Assert.Equal("172.19.0.8", Startup.GetClientPartitionKey(first));
+        Assert.Equal("172.19.0.8", Startup.GetClientPartitionKey(second));
+    }
+
     private static HttpContext Request(string peer, params (string Name, string Value)[] headers) {
         DefaultHttpContext context = new();
         context.Connection.RemoteIpAddress = IPAddress.Parse(peer);

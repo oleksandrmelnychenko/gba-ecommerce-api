@@ -16,7 +16,6 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
-using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -87,7 +86,7 @@ internal sealed class ShopPipelineHost : IAsyncDisposable {
         builder.Services.AddCors(options => options.AddPolicy(
             "CorsPolicy",
             policy => policy.WithOrigins(security.CorsOrigins)));
-        builder.Services.AddRateLimiter(ConfigureRateLimiter);
+        builder.Services.AddRateLimiter(Startup.ConfigureRateLimiter);
         builder.Services.AddResponseCompression();
         builder.Services.AddRequestDecompression();
         builder.Services.AddResponseCaching();
@@ -151,15 +150,5 @@ internal sealed class ShopPipelineHost : IAsyncDisposable {
         Client.Dispose();
         await _application.DisposeAsync();
         if (Directory.Exists(_contentRoot)) Directory.Delete(_contentRoot, recursive: true);
-    }
-
-    private static void ConfigureRateLimiter(RateLimiterOptions options) {
-        foreach (string policyName in typeof(Startup).Assembly.GetTypes()
-                     .SelectMany(type => type.GetCustomAttributes<EnableRateLimitingAttribute>()
-                         .Concat(type.GetMethods().SelectMany(method => method.GetCustomAttributes<EnableRateLimitingAttribute>())))
-                     .Select(attribute => attribute.PolicyName)
-                     .OfType<string>()
-                     .Distinct(StringComparer.Ordinal))
-            options.AddPolicy(policyName, _ => System.Threading.RateLimiting.RateLimitPartition.GetNoLimiter(policyName));
     }
 }

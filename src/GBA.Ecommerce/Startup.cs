@@ -126,8 +126,6 @@ public class Startup {
     private const int _maxCachedSearchOffset = 5000;
     private const int _maxCachedSearchTermLength = 128;
 
-    private static readonly string[] _callerDiscriminatorQueryKeys = { "clientNetId", "netId" };
-
     private readonly IWebHostEnvironment _environment;
 
     public Startup(IWebHostEnvironment env) {
@@ -205,94 +203,7 @@ public class Startup {
                 "search-index",
                 HealthStatus.Unhealthy,
                 Array.Empty<string>());
-        services.AddRateLimiter(options => {
-            options.RejectionStatusCode = 429;
-            options.OnRejected = async (context, cancellationToken) => {
-                context.HttpContext.Response.ContentType = "application/json";
-                context.HttpContext.Response.Headers[HeaderNames.CacheControl] = "no-store";
-                await context.HttpContext.Response.WriteAsync(
-                    JsonSerializer.Serialize(new {
-                        statusCode = StatusCodes.Status429TooManyRequests,
-                        message = "Too many requests"
-                    }),
-                    cancellationToken);
-            };
-
-            options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(context =>
-                RateLimitPartition.GetSlidingWindowLimiter(
-                    GetClientPartitionKey(context),
-                    _ => new SlidingWindowRateLimiterOptions {
-                        PermitLimit = 1200,
-                        Window = TimeSpan.FromMinutes(1),
-                        SegmentsPerWindow = 6,
-                        QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
-                        QueueLimit = 0
-                    }));
-
-            options.AddPolicy("auth", context =>
-                RateLimitPartition.GetFixedWindowLimiter(
-                    GetClientPartitionKey(context),
-                    _ => new FixedWindowRateLimiterOptions {
-                        PermitLimit = 5,
-                        Window = TimeSpan.FromMinutes(1),
-                        QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
-                        QueueLimit = 0
-                    }));
-
-            options.AddPolicy("logout", context =>
-                RateLimitPartition.GetFixedWindowLimiter(
-                    GetClientPartitionKey(context),
-                    _ => new FixedWindowRateLimiterOptions {
-                        PermitLimit = 30,
-                        Window = TimeSpan.FromMinutes(1),
-                        QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
-                        QueueLimit = 0
-                    }));
-
-            options.AddPolicy("search", context =>
-                RateLimitPartition.GetSlidingWindowLimiter(
-                    GetClientPartitionKey(context),
-                    _ => new SlidingWindowRateLimiterOptions {
-                        PermitLimit = 60,
-                        Window = TimeSpan.FromMinutes(1),
-                        SegmentsPerWindow = 6,
-                        QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
-                        QueueLimit = 0
-                    }));
-
-            options.AddPolicy("seo-index", context =>
-                RateLimitPartition.GetSlidingWindowLimiter(
-                    GetClientPartitionKey(context),
-                    _ => new SlidingWindowRateLimiterOptions {
-                        PermitLimit = 300,
-                        Window = TimeSpan.FromMinutes(1),
-                        SegmentsPerWindow = 6,
-                        QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
-                        QueueLimit = 0
-                    }));
-
-            options.AddPolicy("checkout", context =>
-                RateLimitPartition.GetSlidingWindowLimiter(
-                    GetClientPartitionKey(context),
-                    _ => new SlidingWindowRateLimiterOptions {
-                        PermitLimit = 20,
-                        Window = TimeSpan.FromMinutes(1),
-                        SegmentsPerWindow = 4,
-                        QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
-                        QueueLimit = 0
-                    }));
-
-            options.AddPolicy("api", context =>
-                RateLimitPartition.GetSlidingWindowLimiter(
-                    GetClientPartitionKey(context),
-                    _ => new SlidingWindowRateLimiterOptions {
-                        PermitLimit = 600,
-                        Window = TimeSpan.FromMinutes(1),
-                        SegmentsPerWindow = 6,
-                        QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
-                        QueueLimit = 0
-                    }));
-        });
+        services.AddRateLimiter(ConfigureRateLimiter);
 
         services.AddHsts(options => {
             options.MaxAge = TimeSpan.FromDays(365);
@@ -581,6 +492,136 @@ public class Startup {
         });
     }
 
+    internal static void ConfigureRateLimiter(RateLimiterOptions options) {
+        options.RejectionStatusCode = 429;
+        options.OnRejected = async (context, cancellationToken) => {
+            context.HttpContext.Response.ContentType = "application/json";
+            context.HttpContext.Response.Headers[HeaderNames.CacheControl] = "no-store";
+            await context.HttpContext.Response.WriteAsync(
+                JsonSerializer.Serialize(new {
+                    statusCode = StatusCodes.Status429TooManyRequests,
+                    message = "Too many requests"
+                }),
+                cancellationToken);
+        };
+
+        options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(context =>
+            RateLimitPartition.GetSlidingWindowLimiter(
+                GetClientPartitionKey(context),
+                _ => new SlidingWindowRateLimiterOptions {
+                    PermitLimit = 1200,
+                    Window = TimeSpan.FromMinutes(1),
+                    SegmentsPerWindow = 6,
+                    QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+                    QueueLimit = 0
+                }));
+
+        options.AddPolicy("login", context =>
+            RateLimitPartition.GetFixedWindowLimiter(
+                GetClientPartitionKey(context),
+                _ => new FixedWindowRateLimiterOptions {
+                    PermitLimit = 10,
+                    Window = TimeSpan.FromMinutes(1),
+                    QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+                    QueueLimit = 0
+                }));
+
+        options.AddPolicy("token-refresh", context =>
+            RateLimitPartition.GetFixedWindowLimiter(
+                GetClientPartitionKey(context),
+                _ => new FixedWindowRateLimiterOptions {
+                    PermitLimit = 60,
+                    Window = TimeSpan.FromMinutes(1),
+                    QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+                    QueueLimit = 0
+                }));
+
+        options.AddPolicy("sign-up", context =>
+            RateLimitPartition.GetFixedWindowLimiter(
+                GetClientPartitionKey(context),
+                _ => new FixedWindowRateLimiterOptions {
+                    PermitLimit = 5,
+                    Window = TimeSpan.FromMinutes(1),
+                    QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+                    QueueLimit = 0
+                }));
+
+        options.AddPolicy("email-check", context =>
+            RateLimitPartition.GetFixedWindowLimiter(
+                GetClientPartitionKey(context),
+                _ => new FixedWindowRateLimiterOptions {
+                    PermitLimit = 30,
+                    Window = TimeSpan.FromMinutes(1),
+                    QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+                    QueueLimit = 0
+                }));
+
+        options.AddPolicy("logout", context =>
+            RateLimitPartition.GetFixedWindowLimiter(
+                GetClientPartitionKey(context),
+                _ => new FixedWindowRateLimiterOptions {
+                    PermitLimit = 30,
+                    Window = TimeSpan.FromMinutes(1),
+                    QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+                    QueueLimit = 0
+                }));
+
+        options.AddPolicy("search", context =>
+            RateLimitPartition.GetSlidingWindowLimiter(
+                GetClientPartitionKey(context),
+                _ => new SlidingWindowRateLimiterOptions {
+                    PermitLimit = 600,
+                    Window = TimeSpan.FromMinutes(1),
+                    SegmentsPerWindow = 6,
+                    QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+                    QueueLimit = 0
+                }));
+
+        options.AddPolicy("seo-index", context =>
+            RateLimitPartition.GetSlidingWindowLimiter(
+                GetClientPartitionKey(context),
+                _ => new SlidingWindowRateLimiterOptions {
+                    PermitLimit = 300,
+                    Window = TimeSpan.FromMinutes(1),
+                    SegmentsPerWindow = 6,
+                    QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+                    QueueLimit = 0
+                }));
+
+        options.AddPolicy("checkout", context =>
+            RateLimitPartition.GetSlidingWindowLimiter(
+                GetClientPartitionKey(context),
+                _ => new SlidingWindowRateLimiterOptions {
+                    PermitLimit = 20,
+                    Window = TimeSpan.FromMinutes(1),
+                    SegmentsPerWindow = 4,
+                    QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+                    QueueLimit = 0
+                }));
+
+        options.AddPolicy("order-totals", context =>
+            RateLimitPartition.GetSlidingWindowLimiter(
+                GetClientPartitionKey(context),
+                _ => new SlidingWindowRateLimiterOptions {
+                    PermitLimit = 60,
+                    Window = TimeSpan.FromMinutes(1),
+                    SegmentsPerWindow = 4,
+                    QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+                    QueueLimit = 0
+                }));
+
+        options.AddPolicy("api", context =>
+            RateLimitPartition.GetSlidingWindowLimiter(
+                GetClientPartitionKey(context),
+                _ => new SlidingWindowRateLimiterOptions {
+                    PermitLimit = 600,
+                    Window = TimeSpan.FromMinutes(1),
+                    SegmentsPerWindow = 6,
+                    QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+                    QueueLimit = 0
+                }));
+    }
+
     internal static bool ShouldSuppressExceptionHandlerDiagnostics(int statusCode) {
         return statusCode >= StatusCodes.Status400BadRequest
             && statusCode < StatusCodes.Status500InternalServerError;
@@ -631,14 +672,13 @@ public class Startup {
     /// peer address is the same for all of them and the whole shop shares one bucket - so the
     /// "checkout" policy meant 20 sign-ups plus orders plus payment uploads per minute for ALL
     /// customers together, and the 21st shopper was rejected because of strangers. The proxy now
-    /// forwards X-Forwarded-For / X-Real-IP; this method keeps honouring those headers only when
-    /// the peer itself is private or loopback, i.e. the request genuinely came through our own
-    /// front end, so an internet caller cannot spoof its way into someone else's bucket.
+    /// forwards X-Forwarded-For; this method keeps honouring that header only when the peer
+    /// itself is private or loopback, i.e. the request genuinely came through our own front end,
+    /// so an internet caller cannot spoof its way into someone else's bucket.
     /// </para>
     /// <para>
-    /// If the header is still missing, fall back to whatever caller identity the request carries
-    /// before giving up on the peer address, so the failure mode is a per-shopper bucket rather
-    /// than one global bucket. The permit limits themselves are unchanged.
+    /// If the header is missing, the peer address is the key. Nothing the caller puts in the
+    /// query string takes part in it.
     /// </para>
     /// </summary>
     internal static string GetClientPartitionKey(HttpContext context) {
@@ -650,25 +690,9 @@ public class Startup {
             if (!string.IsNullOrWhiteSpace(forwardedIp)) {
                 return forwardedIp;
             }
-
-            string? callerId = GetCallerDiscriminator(context);
-            if (!string.IsNullOrWhiteSpace(callerId)) {
-                return $"caller:{callerId}";
-            }
         }
 
         return remoteIp?.ToString() ?? "unknown";
-    }
-
-    private static string? GetCallerDiscriminator(HttpContext context) {
-        foreach (string key in _callerDiscriminatorQueryKeys) {
-            string? value = context.Request.Query[key].FirstOrDefault();
-            if (Guid.TryParse(value, out Guid parsed) && parsed != Guid.Empty) {
-                return parsed.ToString("N");
-            }
-        }
-
-        return null;
     }
 
     private static string? GetFirstHeaderIp(HttpContext context, string headerName) {
