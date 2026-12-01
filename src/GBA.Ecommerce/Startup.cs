@@ -570,7 +570,7 @@ public class Startup {
                     });
                     await context.Response.WriteAsync(result);
                 }
-            });
+            }).WithMetadata(new HealthCheckEndpointAttribute());
         });
     }
 
@@ -611,8 +611,8 @@ public class Startup {
     internal static string GetClientPartitionKey(HttpContext context) {
         IPAddress? remoteIp = context.Connection.RemoteIpAddress;
 
-        if (IsPrivateOrLoopback(remoteIp)) {
-            string? forwardedIp = GetFirstHeaderIp(context, "X-Forwarded-For");
+        if (RequestClientAddress.IsPrivateOrLoopback(remoteIp)) {
+            string? forwardedIp = RequestClientAddress.GetForwardedFor(context);
 
             if (!string.IsNullOrWhiteSpace(forwardedIp)) {
                 return forwardedIp;
@@ -636,34 +636,6 @@ public class Startup {
         }
 
         return null;
-    }
-
-    private static string? GetFirstHeaderIp(HttpContext context, string headerName) {
-        string? value = context.Request.Headers[headerName].FirstOrDefault();
-        if (string.IsNullOrWhiteSpace(value)) return null;
-
-        string first = value.Split(',')[0].Trim();
-        return IPAddress.TryParse(first, out IPAddress? ipAddress) ? ipAddress.ToString() : null;
-    }
-
-    private static bool IsPrivateOrLoopback(IPAddress? address) {
-        if (address is null) return false;
-        if (IPAddress.IsLoopback(address)) return true;
-
-        if (address.IsIPv4MappedToIPv6) {
-            address = address.MapToIPv4();
-        }
-
-        byte[] bytes = address.GetAddressBytes();
-        return address.AddressFamily switch {
-            System.Net.Sockets.AddressFamily.InterNetwork =>
-                bytes[0] == 10 ||
-                bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31 ||
-                bytes[0] == 192 && bytes[1] == 168,
-            System.Net.Sockets.AddressFamily.InterNetworkV6 =>
-                bytes[0] == 0xfd || bytes[0] == 0xfc,
-            _ => false
-        };
     }
 
     private void ConfigureRequestLocalization(IApplicationBuilder app) {
