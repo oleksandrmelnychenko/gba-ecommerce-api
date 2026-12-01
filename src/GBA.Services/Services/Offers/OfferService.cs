@@ -80,7 +80,7 @@ public sealed class OfferService : IOfferService {
         using IDbConnection connection = _connectionFactory.NewSqlConnection();
         ClientShoppingCart offer = _clientRepositoriesFactory.NewClientShoppingCartRepository(connection).GetByNetId(netId);
 
-        if (offer == null) throw new Exception(OfferResourceNames.OFFER_NOT_EXISTS);
+        if (offer == null || !offer.IsOffer || offer.Deleted) throw new Exception(OfferResourceNames.OFFER_NOT_EXISTS);
         if (!_clientResourceAccessService.CanAccessClientOrAgreement(actorNetId, offer.ClientAgreement.NetUid))
             throw new UnauthorizedAccessException();
 
@@ -102,7 +102,7 @@ public sealed class OfferService : IOfferService {
         using IDbConnection connection = _connectionFactory.NewSqlConnection();
         ClientShoppingCart offer = _clientRepositoriesFactory.NewClientShoppingCartRepository(connection).GetByNetId(netId);
 
-        if (offer == null) throw new Exception(OfferResourceNames.OFFER_NOT_EXISTS);
+        if (offer == null || !offer.IsOffer || offer.Deleted) throw new Exception(OfferResourceNames.OFFER_NOT_EXISTS);
 
         if (offer.ValidUntil < DateTime.Now.Date) throw new Exception(OfferResourceNames.OFFER_EXPIRED);
 
