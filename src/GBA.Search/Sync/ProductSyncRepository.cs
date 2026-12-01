@@ -37,6 +37,8 @@ public interface IProductSyncRepository {
     Task<string> GetSourceFingerprintAsync(CancellationToken ct = default);
 
     Task<string> GetRetailConfigurationSignatureAsync();
+
+    Task<DateTime?> GetOldestActiveWriteTransactionBeginUtcAsync(CancellationToken ct = default);
 }
 
 /// <summary>
@@ -161,6 +163,20 @@ SELECT CONCAT(
 FROM sys.databases d
 LEFT JOIN sys.database_recovery_status drs ON drs.database_id = d.database_id
 WHERE d.database_id = DB_ID()";
+
+    internal const string OldestActiveWriteTransactionSql = @"
+SELECT MIN(DATEADD(MINUTE, -DATEPART(TZOFFSET, SYSDATETIMEOFFSET()), at.transaction_begin_time))
+FROM sys.dm_tran_database_transactions dt
+INNER JOIN sys.dm_tran_active_transactions at ON at.transaction_id = dt.transaction_id
+WHERE dt.database_id = DB_ID()
+  AND dt.database_transaction_type = 1";
+
+    public async Task<DateTime?> GetOldestActiveWriteTransactionBeginUtcAsync(CancellationToken ct = default) {
+        using IDbConnection connection = connectionFactory();
+        CommandDefinition command = new(OldestActiveWriteTransactionSql, commandTimeout: 15, cancellationToken: ct);
+        DateTime? oldest = await connection.ExecuteScalarAsync<DateTime?>(command);
+        return oldest.HasValue ? DateTime.SpecifyKind(oldest.Value, DateTimeKind.Utc) : null;
+    }
 
     public async Task<long> GetLiveProductCountAsync() {
         using IDbConnection connection = connectionFactory();

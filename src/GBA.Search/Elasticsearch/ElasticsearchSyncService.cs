@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Data.Common;
 using System.Diagnostics;
+using System.Globalization;
 using System.Linq;
 using System.Net.Http;
 using System.Text;
@@ -44,10 +46,21 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
     private static readonly TimeSpan ForcedRebuildRetryDelay = TimeSpan.FromMinutes(30);
     private static long _forcedRebuildRetryAfterTicks;
     private static readonly LogThrottle MissingRetailConfigurationAlert = new(TimeSpan.FromMinutes(30));
+    private static readonly TimeSpan MaxChangeFloorHoldBack = TimeSpan.FromHours(6);
+    private static readonly TimeSpan LongTransactionAge = TimeSpan.FromMinutes(15);
+    private static readonly LogThrottle LongTransactionWarning = new(LongTransactionAge);
+    private static readonly LogThrottle TransactionProbeWarning = new(TimeSpan.FromHours(24));
 
     private static readonly JsonSerializerOptions JsonOptions = new() {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase
     };
+
+    internal static DateTime ComputeChangeFloor(DateTime runStartUtc, DateTime? oldestActiveWriteTransactionBeginUtc) {
+        if (oldestActiveWriteTransactionBeginUtc is not { } oldest || oldest >= runStartUtc) return runStartUtc;
+
+        DateTime earliest = runStartUtc - MaxChangeFloorHoldBack;
+        return oldest < earliest ? earliest : oldest;
+    }
 
     internal static IEnumerable<T[]> PartitionBulkItems<T>(
         IReadOnlyCollection<T> items,
@@ -173,7 +186,9 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
 
             int totalIndexed = 0;
             bool swapped = false;
+            DateTime changeFloor;
             try {
+                changeFloor = await ReadNextChangeFloorAsync(runStart, ct);
                 List<ProductSyncData> products = await _repository.GetAllProductsAsync();
                 _log.LogInformation("Fetched {Count} products from SQL", products.Count);
 
@@ -221,6 +236,7 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
             await _cacheInvalidator.InvalidateProductsAsync(ct);
             await _state.SetMarkerAsync(SearchSyncMarkers.SourceDatabase, sourceFingerprint, ct);
             await _state.SetMarkerAsync(SearchSyncMarkers.RetailConfiguration, retailSignature, ct);
+            await WriteChangeFloorAsync(changeFloor, ct);
             await _state.SetWatermarkAsync(runStart, ct);
 
             _log.LogInformation(
@@ -272,7 +288,51 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
     internal static void ResetForcedRebuildBackoff() {
         Interlocked.Exchange(ref _forcedRebuildRetryAfterTicks, 0);
         MissingRetailConfigurationAlert.Reset();
+        LongTransactionWarning.Reset();
+        TransactionProbeWarning.Reset();
     }
+
+    private async Task<DateTime> ReadNextChangeFloorAsync(DateTime runStart, CancellationToken ct) {
+        DateTime? oldest;
+        try {
+            oldest = await _repository.GetOldestActiveWriteTransactionBeginUtcAsync(ct);
+        } catch (DbException exception) when (!ct.IsCancellationRequested) {
+            if (TransactionProbeWarning.ShouldLog(DateTime.UtcNow)) {
+                _log.LogWarning(
+                    exception,
+                    "Open-transaction probe failed (the SQL login needs VIEW SERVER STATE); changes committed more than {OverlapSeconds}s after they were stamped can be missed until the nightly rebuild",
+                    WatermarkOverlapSeconds);
+            }
+
+            return runStart;
+        }
+
+        if (oldest is { } begin
+            && runStart - begin > LongTransactionAge
+            && LongTransactionWarning.ShouldLog(DateTime.UtcNow)) {
+            _log.LogWarning(
+                "A write transaction has been open for {AgeMinutes:0} min (since {Begin:o}); incremental sync re-scans changes from that moment, at most {MaxHours:0} h back, until it ends",
+                (runStart - begin).TotalMinutes,
+                begin,
+                MaxChangeFloorHoldBack.TotalHours);
+        }
+
+        return ComputeChangeFloor(runStart, oldest);
+    }
+
+    private async Task<DateTime> ReadChangeFloorAsync(DateTime watermark, CancellationToken ct) {
+        string? stored = await _state.GetMarkerAsync(SearchSyncMarkers.ChangeFloor, ct);
+        return DateTime.TryParse(stored, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTime floor)
+               && floor < watermark
+            ? floor
+            : watermark;
+    }
+
+    private Task WriteChangeFloorAsync(DateTime changeFloor, CancellationToken ct) =>
+        _state.SetMarkerAsync(
+            SearchSyncMarkers.ChangeFloor,
+            changeFloor.ToString("O", CultureInfo.InvariantCulture),
+            ct);
 
     private async Task<string> ReadRetailConfigurationSignatureAsync() {
         string signature = await _repository.GetRetailConfigurationSignatureAsync();
@@ -356,7 +416,8 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
         SearchSyncActivity.MarkStarted(DateTime.UtcNow);
         Stopwatch sw = Stopwatch.StartNew();
         try {
-            DateTime since = watermark.AddSeconds(-WatermarkOverlapSeconds);
+            DateTime changeFloor = await ReadNextChangeFloorAsync(runStart, ct);
+            DateTime since = (await ReadChangeFloorAsync(watermark, ct)).AddSeconds(-WatermarkOverlapSeconds);
 
             List<long> changedIds = await _repository.GetChangedProductIdsAsync(since);
             List<long> deletedIds = await _repository.GetDeletedProductIdsAsync(since);
@@ -376,6 +437,7 @@ public sealed class ElasticsearchSyncService : IElasticsearchSyncService {
             if (indexedRetailSignature is null) {
                 await _state.SetMarkerAsync(SearchSyncMarkers.RetailConfiguration, retailSignature, ct);
             }
+            await WriteChangeFloorAsync(changeFloor, ct);
             await _state.SetWatermarkAsync(runStart, ct);
 
             if (indexed > 0 || deleted > 0) {

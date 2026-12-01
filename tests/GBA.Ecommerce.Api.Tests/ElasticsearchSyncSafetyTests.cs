@@ -1171,6 +1171,17 @@ public sealed partial class ElasticsearchSyncSafetyTests {
         public Task<string> GetRetailConfigurationSignatureAsync() =>
             Task.FromResult(RetailSignature);
 
+        public DateTime? OldestActiveWriteTransactionBeginUtc { get; set; }
+        public Exception? OldestActiveWriteTransactionError { get; set; }
+        public int OldestActiveWriteTransactionReads { get; private set; }
+
+        public Task<DateTime?> GetOldestActiveWriteTransactionBeginUtcAsync(CancellationToken ct = default) {
+            OldestActiveWriteTransactionReads++;
+            return OldestActiveWriteTransactionError is null
+                ? Task.FromResult(OldestActiveWriteTransactionBeginUtc)
+                : Task.FromException<DateTime?>(OldestActiveWriteTransactionError);
+        }
+
         public int ProductsByIdsCalls { get; private set; }
 
         public Task<List<ProductSyncData>> GetProductsByIdsAsync(
@@ -1212,6 +1223,16 @@ public sealed partial class ElasticsearchSyncSafetyTests {
             set {
                 if (value is null) Markers.Remove(SearchSyncMarkers.RetailConfiguration);
                 else Markers[SearchSyncMarkers.RetailConfiguration] = value;
+            }
+        }
+
+        public DateTime? ChangeFloor {
+            get => Markers.TryGetValue(SearchSyncMarkers.ChangeFloor, out string? value)
+                ? DateTime.Parse(value, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.RoundtripKind)
+                : null;
+            set {
+                if (value is null) Markers.Remove(SearchSyncMarkers.ChangeFloor);
+                else Markers[SearchSyncMarkers.ChangeFloor] = value.Value.ToString("O", System.Globalization.CultureInfo.InvariantCulture);
             }
         }
 

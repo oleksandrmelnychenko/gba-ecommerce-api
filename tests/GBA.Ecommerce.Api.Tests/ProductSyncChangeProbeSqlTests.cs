@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Xml.Linq;
 using Dapper;
+using GBA.Search.Elasticsearch;
 using GBA.Search.Sync;
 using Microsoft.Data.SqlClient;
 
@@ -170,6 +171,42 @@ END AS bit)";
 
         string gate = EstimatedPlan(db, $"DECLARE @Since datetime = '2026-10-19T12:00:00';\n{ProductSyncRepository.HasGlobalRetailDependencyChangesSql}");
         Assert.All(AccessPaths(gate), path => Assert.Equal("Index Seek", path.Operator));
+    }
+
+    [ProductSyncSqlFact]
+    public async Task A_row_committed_after_the_tick_that_overlapped_its_transaction_is_still_returned() {
+        const long productId = 950001;
+        ProductSyncRepository repository = new(() => new SqlConnection(connectionString));
+        using (SqlConnection setup = Open()) {
+            setup.Execute("ALTER DATABASE CURRENT SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE");
+            setup.Execute(
+                "INSERT dbo.Product(ID, Deleted, Updated, Created) VALUES (@productId, 0, '2001-01-01', '2001-01-01')",
+                new { productId });
+        }
+
+        using SqlConnection writer = Open();
+        using SqlTransaction transaction = writer.BeginTransaction();
+        writer.Execute(
+            "WAITFOR DELAY '00:00:00.300'; UPDATE dbo.Product SET Updated = SYSUTCDATETIME() WHERE ID = @productId",
+            new { productId },
+            transaction);
+        using SqlConnection clock = Open();
+        DateTime runStart = clock.QuerySingle<DateTime>("WAITFOR DELAY '00:00:00.300'; SELECT SYSUTCDATETIME()");
+
+        DateTime? oldestOpenTransaction = await repository.GetOldestActiveWriteTransactionBeginUtcAsync();
+        DateTime changeFloor = ElasticsearchSyncService.ComputeChangeFloor(runStart, oldestOpenTransaction);
+        List<long> beforeCommit = await repository.GetChangedProductIdsAsync(new DateTime(2020, 1, 1));
+
+        transaction.Commit();
+
+        Assert.NotNull(oldestOpenTransaction);
+        Assert.Equal(oldestOpenTransaction, changeFloor);
+        Assert.InRange(runStart - changeFloor, TimeSpan.FromMilliseconds(300), TimeSpan.FromSeconds(30));
+        Assert.DoesNotContain(productId, beforeCommit);
+        Assert.DoesNotContain(productId, await repository.GetChangedProductIdsAsync(runStart));
+        Assert.Contains(productId, await repository.GetChangedProductIdsAsync(changeFloor));
+        DateTime? afterCommit = await repository.GetOldestActiveWriteTransactionBeginUtcAsync();
+        Assert.True(afterCommit is null || afterCommit > oldestOpenTransaction);
     }
 
     private SqlConnection Open() {

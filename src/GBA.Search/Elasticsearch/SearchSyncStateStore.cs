@@ -26,6 +26,7 @@ public interface ISearchSyncStateStore {
 public static class SearchSyncMarkers {
     public const string SourceDatabase = "source-database";
     public const string RetailConfiguration = "retail-configuration";
+    public const string ChangeFloor = "change-floor";
 }
 
 public sealed class SearchSyncStateStore : ISearchSyncStateStore {
