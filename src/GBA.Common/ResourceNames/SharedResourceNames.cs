@@ -11,6 +11,8 @@ public static class SharedResourceNames {
 
     public const string USER_DISABLED = "UserDisabled";
 
+    public const string CLIENT_ACCOUNT_NOT_FOUND = "ClientAccountNotFound";
+
     public const string SYNC_STARTED = "SyncStarted";
 
     public const string SYNC_FINISHED = "SyncFinished";

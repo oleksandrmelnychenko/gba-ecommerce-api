@@ -328,6 +328,7 @@ public class Startup {
         services.AddScoped<IRequestTokenService, RequestTokenService>();
         services.AddScoped<ISignUpService, SignUpService>();
         services.AddScoped<IEmailAvailabilityService, EmailAvailabilityService>();
+        services.AddScoped<IStaleClientIdentityService, StaleClientIdentityService>();
         services.AddScoped<IEmailValidationService, EmailValidationService>();
         services.AddScoped<IClientRegistrationTaskService, ClientRegistrationTaskService>();
         services.AddScoped<IClientShoppingCartService, ClientShoppingCartService>();

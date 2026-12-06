@@ -12,7 +12,9 @@ using GBA.Domain.EntityHelpers;
 using GBA.Domain.IdentityEntities;
 using GBA.Domain.Repositories.Clients.Contracts;
 using GBA.Domain.Repositories.Identities.Contracts;
+using GBA.Common.ResourceNames;
 using GBA.Services.Services.UserManagement;
+using GBA.Services.Services.UserManagement.Contracts;
 using Microsoft.Extensions.Localization;
 using Moq;
 
@@ -184,6 +186,100 @@ public sealed class RequestTokenServiceTests {
         Assert.Equal("Refresh token invalid", unknown.Item2);
     }
 
+    [Fact]
+    public async Task A_client_identity_without_a_client_or_workplace_gets_no_session_and_is_told_to_register_again() {
+        TestContext context = CreateContext();
+        UserIdentity orphan = CreateClientIdentity();
+        context.IdentityRepository
+            .Setup(repository => repository.GetUserName(_login))
+            .ReturnsAsync(orphan);
+        context.IdentityRepository
+            .Setup(repository => repository.AuthAndGetClaimsIdentity(orphan, _password))
+            .ReturnsAsync(SuccessfulIdentity(orphan));
+        context.StaleIdentities
+            .Setup(service => service.IsStale(orphan))
+            .Returns(true);
+
+        Tuple<bool, string, CompleteAccessToken> result =
+            await context.Service.RequestToken(_login, _password);
+
+        Assert.False(result.Item1);
+        Assert.Null(result.Item3);
+        Assert.Equal(SharedResourceNames.CLIENT_ACCOUNT_NOT_FOUND, result.Item2);
+        context.UserTokenRepository.Verify(
+            repository => repository.Add(It.IsAny<UserToken>()),
+            Times.Never);
+        context.UserTokenRepository.Verify(
+            repository => repository.Update(It.IsAny<UserToken>()),
+            Times.Never);
+    }
+
+    [Fact]
+    public async Task A_wrong_password_for_an_orphaned_identity_keeps_the_generic_answer() {
+        TestContext context = CreateContext();
+        UserIdentity orphan = CreateClientIdentity();
+        context.IdentityRepository
+            .Setup(repository => repository.GetUserName(_login))
+            .ReturnsAsync(orphan);
+        context.IdentityRepository
+            .Setup(repository => repository.AuthAndGetClaimsIdentity(orphan, "wrong-password"))
+            .ReturnsAsync(FailedIdentity());
+        context.StaleIdentities
+            .Setup(service => service.IsStale(It.IsAny<UserIdentity>()))
+            .Returns(true);
+
+        Tuple<bool, string, CompleteAccessToken> result =
+            await context.Service.RequestToken(_login, "wrong-password");
+
+        Assert.False(result.Item1);
+        Assert.Equal("Invalid credentials", result.Item2);
+        context.StaleIdentities.Verify(
+            service => service.IsStale(It.IsAny<UserIdentity>()),
+            Times.Never);
+    }
+
+    [Fact]
+    public async Task A_refresh_for_an_identity_that_lost_its_client_is_refused_with_the_register_again_message() {
+        TestContext context = CreateContext();
+        UserIdentity identity = CreateClientIdentity();
+        context.IdentityRepository
+            .Setup(repository => repository.GetUserName(_login))
+            .ReturnsAsync(identity);
+        context.IdentityRepository
+            .Setup(repository => repository.AuthAndGetClaimsIdentity(identity, _password))
+            .ReturnsAsync(SuccessfulIdentity(identity));
+        context.ClientRepository
+            .Setup(repository => repository.GetByNetIdWithRoleAndType(identity.NetId))
+            .Returns(new Client { NetUid = identity.NetId });
+        UserToken stored = new() { Id = 7, UserId = identity.Id };
+        context.UserTokenRepository
+            .Setup(repository => repository.Add(It.IsAny<UserToken>()))
+            .Callback<UserToken>(token => stored.Token = token.Token);
+        string refreshToken = (await context.Service.RequestToken(_login, _password)).Item3.RefreshToken;
+        context.UserTokenRepository
+            .Setup(repository => repository.GetByUserId(identity.Id))
+            .Returns(stored);
+        context.IdentityRepository
+            .Setup(repository => repository.AuthAndGetClaimsIdentityByUserId(identity.Id))
+            .ReturnsAsync(new Tuple<ClaimsIdentity, UserIdentity>(SuccessfulIdentity(identity).Item1, identity));
+        context.StaleIdentities
+            .Setup(service => service.IsStale(identity))
+            .Returns(true);
+
+        Tuple<bool, string, CompleteAccessToken> result = await context.Service.RefreshToken(refreshToken);
+
+        Assert.False(result.Item1);
+        Assert.Null(result.Item3);
+        Assert.Equal(SharedResourceNames.CLIENT_ACCOUNT_NOT_FOUND, result.Item2);
+        context.UserTokenRepository.Verify(
+            repository => repository.TryReplace(
+                It.IsAny<long>(),
+                It.IsAny<string>(),
+                It.IsAny<string>(),
+                It.IsAny<string>()),
+            Times.Never);
+    }
+
     private static TestContext CreateContext() {
         SecuritySettings.Initialize(new SecuritySettings {
             JwtKey = new string('k', 64),
@@ -220,13 +316,20 @@ public sealed class RequestTokenServiceTests {
             .Setup(factory => factory.NewUserTokenRepository(identityConnection.Object))
             .Returns(userTokenRepository.Object);
 
+        Mock<IStringLocalizer<SharedResource>> localizer = new();
+        localizer
+            .Setup(instance => instance[It.IsAny<string>()])
+            .Returns((string key) => new LocalizedString(key, key));
+        Mock<IStaleClientIdentityService> staleIdentities = new();
+
         RequestTokenService service = new(
             identityRepositoriesFactory.Object,
             clientRepositoriesFactory.Object,
             connectionFactory.Object,
-            Mock.Of<IStringLocalizer<SharedResource>>());
+            localizer.Object,
+            staleIdentities.Object);
 
-        return new TestContext(service, identityRepository, clientRepository, userTokenRepository);
+        return new TestContext(service, identityRepository, clientRepository, userTokenRepository, staleIdentities);
     }
 
     private static UserIdentity CreateClientIdentity(Guid? netId = null) {
@@ -266,5 +369,6 @@ public sealed class RequestTokenServiceTests {
         RequestTokenService Service,
         Mock<IIdentityRepository> IdentityRepository,
         Mock<IClientRepository> ClientRepository,
-        Mock<IUserTokenRepository> UserTokenRepository);
+        Mock<IUserTokenRepository> UserTokenRepository,
+        Mock<IStaleClientIdentityService> StaleIdentities);
 }

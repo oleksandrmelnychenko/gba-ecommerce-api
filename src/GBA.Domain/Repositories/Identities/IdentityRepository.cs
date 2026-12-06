@@ -304,6 +304,18 @@ public sealed class IdentityRepository : IIdentityRepository {
                 await _userManager.DeleteAsync(user);
     }
 
+    public Task<IdentityResult> RemoveUser(UserIdentity user) {
+        return _userManager.DeleteAsync(user);
+    }
+
+    public async Task<UserIdentity> FindByUserName(string userName) {
+        return string.IsNullOrEmpty(userName) ? null : await _userManager.FindByNameAsync(userName);
+    }
+
+    public async Task<UserIdentity> FindByEmail(string email) {
+        return string.IsNullOrEmpty(email) ? null : await _userManager.FindByEmailAsync(email);
+    }
+
     public async Task<UserIdentity> GetUserName(string userName) {
         return await _userManager.FindByNameAsync(userName) ?? await _userManager.FindByEmailAsync(userName);
     }

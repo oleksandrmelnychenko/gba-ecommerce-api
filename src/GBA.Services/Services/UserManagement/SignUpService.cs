@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.Data;
+using System.Linq;
 using System.Globalization;
 using System.Threading.Tasks;
 using GBA.Common.IdentityConfiguration.Roles;
@@ -27,13 +29,16 @@ public sealed class SignUpService : ISignUpService {
 
     private readonly IRegionRepositoriesFactory _regionRepositoriesFactory;
 
+    private readonly IStaleClientIdentityService _staleClientIdentityService;
+
     public SignUpService(
         IDbConnectionFactory connectionFactory,
         IIdentityRepositoriesFactory identityRepositoriesFactory,
         IClientRepositoriesFactory clientRepositoriesFactory,
         IRegionRepositoriesFactory regionRepositoriesFactory,
         IEcommerceAdminPanelRepositoriesFactory ecommerceRepositoriesFactory,
-        IClientAgreementService clientAgreementService
+        IClientAgreementService clientAgreementService,
+        IStaleClientIdentityService staleClientIdentityService
     ) {
         _connectionFactory = connectionFactory;
 
@@ -44,6 +49,7 @@ public sealed class SignUpService : ISignUpService {
         _regionRepositoriesFactory = regionRepositoriesFactory;
         _ecommerceRepositoriesFactory = ecommerceRepositoriesFactory;
         _clientAgreementService = clientAgreementService;
+        _staleClientIdentityService = staleClientIdentityService;
     }
 
     public async Task<Tuple<IdentityResponse, Client>> SignUp(
@@ -62,6 +68,8 @@ public sealed class SignUpService : ISignUpService {
                 .GetByNetId(ecommerceRegionNetId);
             if (ecommerceRegion == null)
                 throw new ArgumentException("A valid ecommerce region is required.");
+
+            await ReleaseStaleClientIdentities(identityRepository, client);
 
             //client.RegionCode.RegionId = regionRepository.GetLastRecord().Id;
             //client.RegionCodeId = regionCodeRepository.Add(client.RegionCode);
@@ -134,5 +142,24 @@ public sealed class SignUpService : ISignUpService {
             }
 
             return new Tuple<IdentityResponse, Client>(response, client);
+    }
+
+    private async Task ReleaseStaleClientIdentities(IIdentityRepository identityRepository, Client client) {
+        string userName = !string.IsNullOrEmpty(client.MobileNumber)
+            ? client.MobileNumber
+            : client.EmailAddress;
+
+        List<UserIdentity> blockers = new();
+        foreach (UserIdentity candidate in new[] {
+                     await identityRepository.FindByUserName(userName),
+                     await identityRepository.FindByEmail(client.EmailAddress)
+                 })
+            if (candidate != null && blockers.All(blocker => blocker.Id != candidate.Id))
+                blockers.Add(candidate);
+
+        if (blockers.Count == 0 || !blockers.All(_staleClientIdentityService.IsStale)) return;
+
+        foreach (UserIdentity blocker in blockers)
+            await _staleClientIdentityService.TryRemove(blocker);
     }
 }

@@ -43,12 +43,16 @@ public sealed class RequestTokenService : IRequestTokenService {
 
     private readonly IStringLocalizer<SharedResource> _localizer;
 
+    private readonly IStaleClientIdentityService _staleClientIdentityService;
+
     public RequestTokenService(
         IIdentityRepositoriesFactory identityRepositoriesFactory,
         IClientRepositoriesFactory clientRepositoriesFactory,
         IDbConnectionFactory connectionFactory,
-        IStringLocalizer<SharedResource> localizer) {
+        IStringLocalizer<SharedResource> localizer,
+        IStaleClientIdentityService staleClientIdentityService) {
         _identityRepositoriesFactory = identityRepositoriesFactory;
+        _staleClientIdentityService = staleClientIdentityService;
 
         _clientRepositoriesFactory = clientRepositoriesFactory;
 
@@ -80,6 +84,8 @@ public sealed class RequestTokenService : IRequestTokenService {
 
             if (result == null) throw new Exception("Refresh token invalid");
             if (!IsAllowedUserType(result.Item2.UserType)) throw new Exception("Refresh token invalid");
+            if (_staleClientIdentityService.IsStale(result.Item2))
+                return new Tuple<bool, string, CompleteAccessToken>(false, _localizer[SharedResourceNames.CLIENT_ACCOUNT_NOT_FOUND], null);
 
             CompleteAccessToken rotatedToken = GenerateAccessAndRefreshToken(
                 userTokenRepository,
@@ -139,7 +145,8 @@ public sealed class RequestTokenService : IRequestTokenService {
                 if (identityResult.Item1 == null) return new Tuple<bool, string, CompleteAccessToken>(false, identityResult.Item2, null);
                 if (!IsAllowedUserType(identityResult.Item3.UserType))
                     return new Tuple<bool, string, CompleteAccessToken>(false, _localizer[SharedResourceNames.INVALID_CREDENTIALS], null);
-
+                if (_staleClientIdentityService.IsStale(identityResult.Item3))
+                    return new Tuple<bool, string, CompleteAccessToken>(false, _localizer[SharedResourceNames.CLIENT_ACCOUNT_NOT_FOUND], null);
 
                 Client client = _clientRepositoriesFactory.NewClientRepository(connection).GetByNetIdWithRoleAndType(identityResult.Item3.NetId);
 

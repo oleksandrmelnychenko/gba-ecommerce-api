@@ -20,6 +20,7 @@ using GBA.Ecommerce.Auth;
 using GBA.Ecommerce.Controllers;
 using GBA.Ecommerce.Controllers.UserManagement;
 using GBA.Services.Services.UserManagement;
+using GBA.Services.Services.UserManagement.Contracts;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -255,7 +256,8 @@ public sealed class ShopTokenSeparationTests {
             identityFactory.Object,
             Mock.Of<IClientRepositoriesFactory>(),
             connectionFactory.Object,
-            Mock.Of<IStringLocalizer<SharedResource>>());
+            Mock.Of<IStringLocalizer<SharedResource>>(),
+            Mock.Of<IStaleClientIdentityService>());
 
         Assert.False(await service.RevokeRefreshToken(stale));
         userTokens.Verify(repository => repository.TryReplace(
@@ -295,7 +297,8 @@ public sealed class ShopTokenSeparationTests {
             identityFactory.Object,
             Mock.Of<IClientRepositoriesFactory>(),
             connectionFactory.Object,
-            Mock.Of<IStringLocalizer<SharedResource>>());
+            Mock.Of<IStringLocalizer<SharedResource>>(),
+            Mock.Of<IStaleClientIdentityService>());
 
         DataException error = await Assert.ThrowsAsync<DataException>(
             () => service.RevokeRefreshToken(refreshToken));
@@ -323,7 +326,8 @@ public sealed class ShopTokenSeparationTests {
             identityFactory.Object,
             Mock.Of<IClientRepositoriesFactory>(),
             connectionFactory.Object,
-            Mock.Of<IStringLocalizer<SharedResource>>());
+            Mock.Of<IStringLocalizer<SharedResource>>(),
+            Mock.Of<IStaleClientIdentityService>());
 
         Assert.True(await service.RevokeRefreshToken(refreshToken));
         userTokens.Verify(repository => repository.TryReplace(
@@ -364,7 +368,8 @@ public sealed class ShopTokenSeparationTests {
             identityFactory.Object,
             Mock.Of<IClientRepositoriesFactory>(),
             connectionFactory.Object,
-            Mock.Of<IStringLocalizer<SharedResource>>());
+            Mock.Of<IStringLocalizer<SharedResource>>(),
+            Mock.Of<IStaleClientIdentityService>());
 
         DataException error = await Assert.ThrowsAsync<DataException>(
             () => service.RevokeRefreshToken(refreshToken));
@@ -428,7 +433,8 @@ public sealed class ShopTokenSeparationTests {
             identityFactory.Object,
             Mock.Of<IClientRepositoriesFactory>(),
             connectionFactory.Object,
-            Mock.Of<IStringLocalizer<SharedResource>>());
+            Mock.Of<IStringLocalizer<SharedResource>>(),
+            Mock.Of<IStaleClientIdentityService>());
 
         Task<Tuple<bool, string, CompleteAccessToken>> refresh = service.RefreshToken(refreshToken);
         await lookupStarted.Task;
@@ -495,7 +501,8 @@ public sealed class ShopTokenSeparationTests {
             identityFactory.Object,
             Mock.Of<IClientRepositoriesFactory>(),
             connectionFactory.Object,
-            Mock.Of<IStringLocalizer<SharedResource>>());
+            Mock.Of<IStringLocalizer<SharedResource>>(),
+            Mock.Of<IStaleClientIdentityService>());
 
         Tuple<bool, string, CompleteAccessToken> result = await service.RefreshToken(refreshToken);
 
@@ -553,7 +560,8 @@ public sealed class ShopTokenSeparationTests {
             identityFactory.Object,
             Mock.Of<IClientRepositoriesFactory>(),
             connectionFactory.Object,
-            Mock.Of<IStringLocalizer<SharedResource>>());
+            Mock.Of<IStringLocalizer<SharedResource>>(),
+            Mock.Of<IStaleClientIdentityService>());
 
         string? previousEnvironment = Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT");
         try {

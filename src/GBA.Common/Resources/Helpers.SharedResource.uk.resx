@@ -132,6 +132,9 @@
     <data name="UserDisabled" xml:space="preserve">
     <value>Користувач заблокований</value>
   </data>
+    <data name="ClientAccountNotFound" xml:space="preserve">
+    <value>Обліковий запис не знайдено. Будь ласка, зареєструйтеся ще раз з тим самим номером телефону.</value>
+  </data>
     <data name="SyncStarted" xml:space="preserve">
     <value>Синхронізацію розпочато</value>
   </data>

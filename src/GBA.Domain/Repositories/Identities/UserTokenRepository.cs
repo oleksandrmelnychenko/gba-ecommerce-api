@@ -67,4 +67,12 @@ public sealed class UserTokenRepository : IUserTokenRepository {
             )
             .SingleOrDefault();
     }
+
+    public void RemoveByUserId(string userId) {
+        _connection.Execute(
+            "DELETE FROM UserToken " +
+            "WHERE UserID = @UserId",
+            new { UserId = userId }
+        );
+    }
 }

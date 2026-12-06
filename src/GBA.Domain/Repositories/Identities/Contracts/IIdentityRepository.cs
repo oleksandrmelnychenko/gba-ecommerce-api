@@ -40,4 +40,10 @@ public interface IIdentityRepository {
     Task DeleteUser(UserIdentity user);
 
     Task DeleteUserByNetId(string netId);
+
+    Task<IdentityResult> RemoveUser(UserIdentity user);
+
+    Task<UserIdentity> FindByUserName(string userName);
+
+    Task<UserIdentity> FindByEmail(string email);
 }

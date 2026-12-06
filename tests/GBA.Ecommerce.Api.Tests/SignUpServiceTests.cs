@@ -12,6 +12,7 @@ using GBA.Domain.Repositories.Regions.Contracts;
 using GBA.Services.Services.Clients;
 using GBA.Services.Services.Clients.Contracts;
 using GBA.Services.Services.UserManagement;
+using GBA.Services.Services.UserManagement.Contracts;
 using Microsoft.AspNetCore.Identity;
 using Moq;
 using Xunit;
@@ -37,7 +38,8 @@ public sealed class SignUpServiceTests {
             clientRepositoriesFactory.Object,
             Mock.Of<IRegionRepositoriesFactory>(),
             Mock.Of<IEcommerceAdminPanelRepositoriesFactory>(),
-            agreementService.Object);
+            agreementService.Object,
+            Mock.Of<IStaleClientIdentityService>());
 
         DefaultAgreementTemplateUnavailableException actual =
             await Assert.ThrowsAsync<DefaultAgreementTemplateUnavailableException>(
@@ -136,7 +138,8 @@ public sealed class SignUpServiceTests {
             clientRepositoriesFactory.Object,
             Mock.Of<IRegionRepositoriesFactory>(),
             ecommerceRepositoriesFactory.Object,
-            agreementService.Object);
+            agreementService.Object,
+            Mock.Of<IStaleClientIdentityService>());
 
         Tuple<IdentityResponse, Client> result = await service.SignUp(
             client,
@@ -227,7 +230,8 @@ public sealed class SignUpServiceTests {
             clientRepositoriesFactory.Object,
             Mock.Of<IRegionRepositoriesFactory>(),
             ecommerceRepositoriesFactory.Object,
-            agreementService.Object);
+            agreementService.Object,
+            Mock.Of<IStaleClientIdentityService>());
 
         await service.SignUp(client, password, regionNetId);
 
