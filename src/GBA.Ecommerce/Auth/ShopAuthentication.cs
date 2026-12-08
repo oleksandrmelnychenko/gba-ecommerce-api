@@ -151,6 +151,11 @@ public static class ShopAuthentication {
                 DefaultPolicies.ShopAdministrativePolicy,
                 BuildAdministrativePolicy(administrativeSchemes, DefaultPolicies.AdministrativeRolesPolicy.Split(',')));
             options.AddPolicy(
+                DefaultPolicies.ShopSearchSyncPolicy,
+                BuildAdministrativePolicy(
+                    administrativeSchemes,
+                    DefaultPolicies.AdministrativeRolesPolicy.Split(',').Append(DefaultPolicies.SyncServiceRole)));
+            options.AddPolicy(
                 DefaultPolicies.ShopAdministratorPolicy,
                 BuildAdministrativePolicy(administrativeSchemes, new[] { "Administrator" }));
         });

@@ -19,7 +19,6 @@ using Microsoft.AspNetCore.RateLimiting;
 namespace GBA.Ecommerce.Controllers;
 
 [AssignControllerRoute(WebApiEnvironmnet.Current, WebApiVersion.ApiVersion1, "elasticsearch")]
-[Authorize(Policy = DefaultPolicies.ShopAdministrativePolicy)]
 public sealed class ElasticsearchController(
     IElasticsearchSyncService syncService,
     IElasticsearchProductSearchService searchService,
@@ -57,6 +56,7 @@ public sealed class ElasticsearchController(
 
     [HttpPost]
     [Route("sync/full")]
+    [Authorize(Policy = DefaultPolicies.ShopSearchSyncPolicy)]
     public async Task<IActionResult> FullSyncAsync(CancellationToken ct) {
         SyncResult result = await syncService.FullRebuildAsync(ct);
         return result.Success
@@ -68,6 +68,7 @@ public sealed class ElasticsearchController(
 
     [HttpPost]
     [Route("sync/incremental")]
+    [Authorize(Policy = DefaultPolicies.ShopSearchSyncPolicy)]
     public async Task<IActionResult> IncrementalSyncAsync(CancellationToken ct) {
         SyncResult result = await syncService.IncrementalSyncAsync(ct);
         return result.Success
@@ -103,6 +104,7 @@ public sealed class ElasticsearchController(
 
     [HttpGet]
     [Route("search/debug")]
+    [Authorize(Policy = DefaultPolicies.ShopAdministrativePolicy)]
     public async Task<IActionResult> SearchDebugAsync(
         [FromQuery] string query,
         [FromQuery] int limit = 20,

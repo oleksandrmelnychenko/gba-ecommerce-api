@@ -27,6 +27,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
@@ -76,6 +77,23 @@ public sealed class ShopTokenSeparationTests {
         await using ShopHost host = await ShopHost.StartAsync(legacy: false, withGbaServer: true);
 
         Assert.Equal(HttpStatusCode.Forbidden, await host.PostAsync("/es-full", GbaToken("User", "SalesAnalytic")));
+    }
+
+    [Fact]
+    public async Task Sync_service_account_rebuilds_the_search_index_and_reaches_nothing_else() {
+        await using ShopHost host = await ShopHost.StartAsync(legacy: false, withGbaServer: true);
+        string token = GbaToken("User", GBA.Common.IdentityConfiguration.Policies.DefaultPolicies.SyncServiceRole);
+
+        Assert.Equal(HttpStatusCode.OK, await host.PostAsync("/es-full", token));
+        Assert.Equal(HttpStatusCode.OK, await host.PostAsync("/es-incremental", token));
+        Assert.Equal(HttpStatusCode.Forbidden, await host.GetAsync("/es-debug", token));
+        Assert.Equal(HttpStatusCode.Forbidden, await host.PostAsync("/maintenance", token));
+        Assert.Equal(HttpStatusCode.Forbidden, await host.PostAsync("/region-update", token));
+        Assert.Equal(HttpStatusCode.Unauthorized, await host.GetAsync("/customer", token));
+        Assert.Equal(HttpStatusCode.Forbidden, await host.PostAsync("/es-full", ShopToken("Client", GBA.Common.IdentityConfiguration.Policies.DefaultPolicies.SyncServiceRole)));
+        Assert.Equal(HttpStatusCode.Forbidden, await host.PostAsync("/es-incremental", GbaToken("User", "SalesAnalytic")));
+        Assert.Equal(HttpStatusCode.OK, await host.GetAsync("/es-debug", GbaToken("User", "GBA")));
+        Assert.Equal(HttpStatusCode.OK, await host.GetAsync("/es-health", null));
     }
 
     [Fact]
@@ -175,9 +193,22 @@ public sealed class ShopTokenSeparationTests {
 
     [Fact]
     public void Administration_endpoints_use_the_explicit_administration_policies() {
+        Assert.Null(typeof(ElasticsearchController).GetCustomAttribute<AuthorizeAttribute>());
         Assert.Equal(
             GBA.Common.IdentityConfiguration.Policies.DefaultPolicies.ShopAdministrativePolicy,
-            typeof(ElasticsearchController).GetCustomAttribute<AuthorizeAttribute>()!.Policy);
+            typeof(ElasticsearchController).GetMethod(nameof(ElasticsearchController.SearchDebugAsync))!
+                .GetCustomAttribute<AuthorizeAttribute>()!.Policy);
+        foreach (string action in new[] { nameof(ElasticsearchController.FullSyncAsync), nameof(ElasticsearchController.IncrementalSyncAsync) }) {
+            Assert.Equal(
+                GBA.Common.IdentityConfiguration.Policies.DefaultPolicies.ShopSearchSyncPolicy,
+                typeof(ElasticsearchController).GetMethod(action)!.GetCustomAttribute<AuthorizeAttribute>()!.Policy);
+        }
+        Assert.All(
+            typeof(ElasticsearchController).GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly)
+                .Where(method => method.GetCustomAttribute<RouteAttribute>() != null),
+            method => Assert.True(
+                method.GetCustomAttribute<AuthorizeAttribute>() != null || method.GetCustomAttribute<AllowAnonymousAttribute>() != null,
+                method.Name));
         Assert.Equal(
             GBA.Common.IdentityConfiguration.Policies.DefaultPolicies.ShopAdministratorPolicy,
             typeof(MaintenanceController).GetCustomAttribute<AuthorizeAttribute>()!.Policy);
@@ -663,6 +694,10 @@ public sealed class ShopTokenSeparationTests {
                 .WithMetadata(Metadata(typeof(UserProfilesController), nameof(UserProfilesController.GetClientByNetId)));
             application.MapPost("/es-full", () => Results.Ok())
                 .WithMetadata(Metadata(typeof(ElasticsearchController), nameof(ElasticsearchController.FullSyncAsync)));
+            application.MapPost("/es-incremental", () => Results.Ok())
+                .WithMetadata(Metadata(typeof(ElasticsearchController), nameof(ElasticsearchController.IncrementalSyncAsync)));
+            application.MapGet("/es-debug", () => Results.Ok())
+                .WithMetadata(Metadata(typeof(ElasticsearchController), nameof(ElasticsearchController.SearchDebugAsync)));
             application.MapGet("/es-health", () => Results.Ok())
                 .WithMetadata(Metadata(typeof(ElasticsearchController), nameof(ElasticsearchController.HealthAsync)));
             application.MapPost("/maintenance", () => Results.Ok())
