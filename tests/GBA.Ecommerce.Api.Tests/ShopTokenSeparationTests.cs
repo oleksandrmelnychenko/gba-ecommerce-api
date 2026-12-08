@@ -19,6 +19,9 @@ using GBA.Domain.Repositories.Identities.Contracts;
 using GBA.Ecommerce.Auth;
 using GBA.Ecommerce.Controllers;
 using GBA.Ecommerce.Controllers.UserManagement;
+using GBA.Search.Configuration;
+using GBA.Search.Elasticsearch;
+using GBA.Search.Sync;
 using GBA.Services.Services.UserManagement;
 using GBA.Services.Services.UserManagement.Contracts;
 using Microsoft.AspNetCore.Authorization;
@@ -31,6 +34,8 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Tokens;
 using Moq;
 
@@ -54,6 +59,8 @@ public sealed class ShopTokenSeparationTests {
         Assert.Equal(HttpStatusCode.OK, await host.GetAsync("/customer", token));
         Assert.Equal(HttpStatusCode.OK, await host.GetAsync("/customer-plain", token));
         Assert.Equal(HttpStatusCode.Forbidden, await host.PostAsync("/es-full", token));
+        Assert.Equal(HttpStatusCode.Forbidden, await host.PostAsync("/es-incremental", token));
+        Assert.Equal(HttpStatusCode.Forbidden, await host.GetAsync("/es-debug", token));
         Assert.Equal(HttpStatusCode.Forbidden, await host.PostAsync("/maintenance", token));
         Assert.Equal(HttpStatusCode.Forbidden, await host.PostAsync("/region-update", token));
     }
@@ -86,6 +93,7 @@ public sealed class ShopTokenSeparationTests {
 
         Assert.Equal(HttpStatusCode.OK, await host.PostAsync("/es-full", token));
         Assert.Equal(HttpStatusCode.OK, await host.PostAsync("/es-incremental", token));
+        Assert.Equal(HttpStatusCode.OK, await host.GetAsync("/es-health", token));
         Assert.Equal(HttpStatusCode.Forbidden, await host.GetAsync("/es-debug", token));
         Assert.Equal(HttpStatusCode.Forbidden, await host.PostAsync("/maintenance", token));
         Assert.Equal(HttpStatusCode.Forbidden, await host.PostAsync("/region-update", token));
@@ -94,6 +102,85 @@ public sealed class ShopTokenSeparationTests {
         Assert.Equal(HttpStatusCode.Forbidden, await host.PostAsync("/es-incremental", GbaToken("User", "SalesAnalytic")));
         Assert.Equal(HttpStatusCode.OK, await host.GetAsync("/es-debug", GbaToken("User", "GBA")));
         Assert.Equal(HttpStatusCode.OK, await host.GetAsync("/es-health", null));
+    }
+
+    [Fact]
+    public async Task Sync_service_account_executes_routed_elasticsearch_sync_and_health_endpoints_with_least_privilege() {
+        Mock<IElasticsearchSyncService> sync = new();
+        sync.Setup(service => service.FullRebuildAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new SyncResult { Success = true, DocumentsIndexed = 42, ElapsedMs = 15 });
+        sync.Setup(service => service.IncrementalSyncAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new SyncResult { Success = true, DocumentsIndexed = 3, ElapsedMs = 4 });
+
+        Mock<IElasticsearchProductSearchService> search = new();
+        search.Setup(service => service.SearchDebugAsync(
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ElasticsearchDebugResult());
+
+        Mock<IElasticsearchIndexService> index = new();
+        index.Setup(service => service.IsHealthyAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        index.Setup(service => service.IndexExistsAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true);
+
+        Mock<ISearchSyncStateStore> stateStore = new();
+        stateStore.Setup(store => store.GetWatermarkAsync(It.IsAny<CancellationToken>())).ReturnsAsync(DateTime.UtcNow);
+        stateStore.Setup(store => store.GetMarkerAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string?)null);
+
+        await using ShopPipelineHost host = await ShopPipelineHost.StartAsync(
+            services => {
+                services.AddScoped(_ => sync.Object);
+                services.AddScoped(_ => search.Object);
+                services.AddScoped(_ => new SearchSyncHealthProbe(
+                    index.Object,
+                    stateStore.Object,
+                    Options.Create(new SyncSettings { LagWarningSeconds = 900 }),
+                    Options.Create(new ElasticsearchSettings()),
+                    NullLogger<SearchSyncHealthProbe>.Instance));
+            },
+            gbaServerAuth: GbaServer());
+
+        string syncToken = GbaToken("User", GBA.Common.IdentityConfiguration.Policies.DefaultPolicies.SyncServiceRole);
+        string adminToken = GbaToken("User", "GBA");
+        string nonAdminUserToken = GbaToken("User", "SalesAnalytic");
+        string customerToken = ShopPipelineHost.CustomerToken();
+
+        using HttpResponseMessage anonFull = await host.SendAsync(HttpMethod.Post, "/api/v1/uk/elasticsearch/sync/full");
+        using HttpResponseMessage anonIncremental = await host.SendAsync(HttpMethod.Post, "/api/v1/uk/elasticsearch/sync/incremental");
+        using HttpResponseMessage anonDebug = await host.SendAsync(HttpMethod.Get, "/api/v1/uk/elasticsearch/search/debug?query=oil");
+        using HttpResponseMessage anonHealth = await host.SendAsync(HttpMethod.Get, "/api/v1/uk/elasticsearch/health");
+
+        Assert.Equal(HttpStatusCode.Unauthorized, anonFull.StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, anonIncremental.StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, anonDebug.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, anonHealth.StatusCode);
+
+        using HttpResponseMessage customerFull = await host.SendAsync(HttpMethod.Post, "/api/v1/uk/elasticsearch/sync/full", customerToken);
+        using HttpResponseMessage customerIncremental = await host.SendAsync(HttpMethod.Post, "/api/v1/uk/elasticsearch/sync/incremental", customerToken);
+        using HttpResponseMessage customerDebug = await host.SendAsync(HttpMethod.Get, "/api/v1/uk/elasticsearch/search/debug?query=oil", customerToken);
+        using HttpResponseMessage nonAdminFull = await host.SendAsync(HttpMethod.Post, "/api/v1/uk/elasticsearch/sync/full", nonAdminUserToken);
+
+        Assert.Equal(HttpStatusCode.Forbidden, customerFull.StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, customerIncremental.StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, customerDebug.StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, nonAdminFull.StatusCode);
+        sync.Verify(service => service.FullRebuildAsync(It.IsAny<CancellationToken>()), Times.Never);
+        sync.Verify(service => service.IncrementalSyncAsync(It.IsAny<CancellationToken>()), Times.Never);
+
+        using HttpResponseMessage syncHealth = await host.SendAsync(HttpMethod.Get, "/api/v1/uk/elasticsearch/health", syncToken);
+        using HttpResponseMessage syncFull = await host.SendAsync(HttpMethod.Post, "/api/v1/uk/elasticsearch/sync/full", syncToken);
+        using HttpResponseMessage syncIncremental = await host.SendAsync(HttpMethod.Post, "/api/v1/uk/elasticsearch/sync/incremental", syncToken);
+        using HttpResponseMessage syncDebug = await host.SendAsync(HttpMethod.Get, "/api/v1/uk/elasticsearch/search/debug?query=oil", syncToken);
+        using HttpResponseMessage adminDebug = await host.SendAsync(HttpMethod.Get, "/api/v1/uk/elasticsearch/search/debug?query=oil", adminToken);
+
+        Assert.Equal(HttpStatusCode.OK, syncHealth.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, syncFull.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, syncIncremental.StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, syncDebug.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, adminDebug.StatusCode);
+        sync.Verify(service => service.FullRebuildAsync(It.IsAny<CancellationToken>()), Times.Once);
+        sync.Verify(service => service.IncrementalSyncAsync(It.IsAny<CancellationToken>()), Times.Once);
+        search.Verify(service => service.SearchDebugAsync(
+            "oil", "uk", 20, 0, It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]
@@ -156,6 +243,10 @@ public sealed class ShopTokenSeparationTests {
         Assert.Equal(HttpStatusCode.OK, await host.GetAsync("/es-health", token: null));
         Assert.Equal(HttpStatusCode.Unauthorized, await host.GetAsync("/customer", token: null));
         Assert.Equal(HttpStatusCode.Unauthorized, await host.PostAsync("/es-full", token: null));
+        Assert.Equal(HttpStatusCode.Unauthorized, await host.PostAsync("/es-incremental", token: null));
+        Assert.Equal(HttpStatusCode.Unauthorized, await host.GetAsync("/es-debug", token: null));
+        Assert.Equal(HttpStatusCode.Unauthorized, await host.PostAsync("/maintenance", token: null));
+        Assert.Equal(HttpStatusCode.Unauthorized, await host.PostAsync("/region-update", token: null));
     }
 
     [Fact]

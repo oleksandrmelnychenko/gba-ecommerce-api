@@ -47,7 +47,9 @@ internal sealed class ShopPipelineHost : IAsyncDisposable {
             .OfType<RouteEndpoint>()
             .ToList();
 
-    public static async Task<ShopPipelineHost> StartAsync(Action<IServiceCollection>? configureServices = null) {
+    public static async Task<ShopPipelineHost> StartAsync(
+        Action<IServiceCollection>? configureServices = null,
+        GbaServerAuthSettings? gbaServerAuth = null) {
         string contentRoot = Path.Combine(Path.GetTempPath(), $"gba-shop-pipeline-{Guid.NewGuid():N}");
         Directory.CreateDirectory(Path.Combine(contentRoot, "Documents"));
         await File.WriteAllTextAsync(Path.Combine(contentRoot, "Documents", DocumentName), "document");
@@ -70,7 +72,7 @@ internal sealed class ShopPipelineHost : IAsyncDisposable {
 
         builder.Services.AddShopAuthentication(
             security,
-            GbaServerAuthSettings.Create(new GbaServerAuthSettings(), security));
+            GbaServerAuthSettings.Create(gbaServerAuth ?? new GbaServerAuthSettings(), security));
         builder.Services
             .AddControllers()
             .AddApplicationPart(typeof(Startup).Assembly)
